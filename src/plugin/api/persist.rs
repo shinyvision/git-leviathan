@@ -9,8 +9,7 @@
 //!
 //! Migrations are run inline at open-time by calling each transform's Lua
 //! function, since `Migration::transform` is a `Fn(Value)->Value` closure
-//! that can't capture a `&Lua` reference. The result is then handed to
-//! `PersistStore::from_loaded`.
+//! that cannot capture a Lua reference. Changes are committed against the original snapshot.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -20,9 +19,7 @@ use mlua::{
     Function, Lua, LuaSerdeExt, Table, UserData, UserDataMethods, Value as LuaValue, Variadic,
 };
 
-use crate::plugin::persist::{
-    load_store_file_or_default, write_store_file_atomic, PersistStore, StoreFile,
-};
+use crate::plugin::persist::{commit_snapshot, set_key, store_snapshot, PersistStore, StoreFile};
 use crate::plugin::storage::{PluginStoragePaths, StorageSurface};
 
 #[derive(Clone)]
@@ -31,13 +28,13 @@ pub struct PersistContext {
 }
 
 struct PersistStoreUserdata {
-    inner: Rc<RefCell<PersistStore>>,
+    inner: PersistStore,
 }
 
 impl UserData for PersistStoreUserdata {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("get", |lua, this, key: String| {
-            match this.inner.borrow().get_value(&key) {
+            match this.inner.get_value(&key).map_err(mlua::Error::external)? {
                 Some(v) => lua.to_value(&v),
                 None => Ok(LuaValue::Nil),
             }
@@ -45,15 +42,13 @@ impl UserData for PersistStoreUserdata {
         methods.add_method("set", |lua, this, (key, value): (String, LuaValue)| {
             let json: serde_json::Value = lua.from_value(value).map_err(mlua::Error::external)?;
             this.inner
-                .borrow_mut()
                 .set_value(&key, json)
                 .map_err(mlua::Error::external)?;
             Ok(())
         });
-        methods.add_method("version", |_, this, ()| Ok(this.inner.borrow().version()));
+        methods.add_method("version", |_, this, ()| Ok(this.inner.version()));
         methods.add_method("delete", |_, this, key: String| {
             this.inner
-                .borrow_mut()
                 .delete_value(&key)
                 .map_err(mlua::Error::external)?;
             Ok(())
@@ -75,11 +70,7 @@ impl UserData for PersistTransactionUserdata {
         });
         methods.add_method("set", |lua, this, (key, value): (String, LuaValue)| {
             let json: serde_json::Value = lua.from_value(value).map_err(mlua::Error::external)?;
-            if let serde_json::Value::Object(map) = &mut *this.data.borrow_mut() {
-                map.insert(key, json);
-            } else {
-                *this.data.borrow_mut() = serde_json::json!({ key: json });
-            }
+            set_key(&mut this.data.borrow_mut(), &key, json);
             Ok(())
         });
         methods.add_method("delete", |_, this, key: String| {
@@ -106,17 +97,11 @@ pub fn install(lua: &Lua, ctx: PersistContext, leviathan: &Table) -> mlua::Resul
         "open",
         lua.create_function(move |lua_inner, (name, opts): (String, Option<Table>)| {
             let plan = build_open_plan(lua_inner, &open_ctx, name, opts)?;
-            let loaded = load_and_migrate(lua_inner, &open_ctx, &plan)?;
-            let file = StoreFile {
-                version: loaded.version,
-                data: loaded.data.clone(),
-            };
-            write_store_file_atomic(&plan.path, &file).map_err(mlua::Error::external)?;
-
-            let store = PersistStore::from_loaded(plan.path, loaded.version, loaded.data);
-            Ok(PersistStoreUserdata {
-                inner: Rc::new(RefCell::new(store)),
-            })
+            let initial = store_snapshot(&plan.path).map_err(mlua::Error::external)?;
+            let file = load_and_migrate(lua_inner, &open_ctx, &plan, initial.as_ref())?;
+            let inner = PersistStore::open_migrated(&plan.path, initial.as_ref(), &file)
+                .map_err(mlua::Error::external)?;
+            Ok(PersistStoreUserdata { inner })
         })?,
     )?;
 
@@ -130,7 +115,8 @@ pub fn install(lua: &Lua, ctx: PersistContext, leviathan: &Table) -> mlua::Resul
                 .and_then(|t| t.get::<Option<String>>("name").ok().flatten())
                 .unwrap_or_else(|| "default".to_string());
             let plan = build_open_plan(lua_inner, &tx_ctx, name, opts)?;
-            let loaded = load_and_migrate(lua_inner, &tx_ctx, &plan)?;
+            let initial = store_snapshot(&plan.path).map_err(mlua::Error::external)?;
+            let loaded = load_and_migrate(lua_inner, &tx_ctx, &plan, initial.as_ref())?;
             let data = Rc::new(RefCell::new(loaded.data));
             let tx = PersistTransactionUserdata {
                 data: Rc::clone(&data),
@@ -142,18 +128,13 @@ pub fn install(lua: &Lua, ctx: PersistContext, leviathan: &Table) -> mlua::Resul
                 version: loaded.version,
                 data: data.borrow().clone(),
             };
-            write_store_file_atomic(&plan.path, &file).map_err(mlua::Error::external)?;
+            commit_snapshot(&plan.path, initial.as_ref(), &file).map_err(mlua::Error::external)?;
             Ok(true)
         })?,
     )?;
 
     leviathan.set("persist", persist)?;
     Ok(())
-}
-
-struct LoadedStore {
-    version: u32,
-    data: serde_json::Value,
 }
 
 fn build_open_plan(
@@ -209,9 +190,15 @@ fn parse_transaction_args(args: Variadic<LuaValue>) -> mlua::Result<(Option<Tabl
     }
 }
 
-fn load_and_migrate(lua: &Lua, ctx: &PersistContext, plan: &OpenPlan) -> mlua::Result<LoadedStore> {
-    let mut file = load_store_file_or_default(&plan.path, plan.target_version)
-        .map_err(mlua::Error::external)?;
+fn load_and_migrate(
+    lua: &Lua,
+    ctx: &PersistContext,
+    plan: &OpenPlan,
+    initial: Option<&StoreFile>,
+) -> mlua::Result<StoreFile> {
+    let mut file = initial
+        .cloned()
+        .unwrap_or_else(|| StoreFile::empty(plan.target_version));
 
     while file.version < plan.target_version {
         if let Some((_, to, func)) = plan
@@ -266,10 +253,7 @@ fn load_and_migrate(lua: &Lua, ctx: &PersistContext, plan: &OpenPlan) -> mlua::R
         )));
     }
 
-    Ok(LoadedStore {
-        version: file.version,
-        data: file.data,
-    })
+    Ok(file)
 }
 
 struct FileMigration {

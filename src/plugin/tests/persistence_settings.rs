@@ -327,6 +327,64 @@ fn persist_transaction_rolls_back_on_callback_failure() {
     assert_eq!(host.read_global_i64("persistence_settings", "b"), Some(2));
 }
 
+#[test]
+fn open_store_handles_preserve_transactions_and_migrations() {
+    let mut host = MockHost::new();
+    host.load_inline(
+        "persistence_settings",
+        MANIFEST,
+        r#"
+        local persist = leviathan.persist
+        local held = persist.open("review")
+        held:set("title", "December review")
+        local second = persist.open("review")
+        persist.transaction({ name = "review" }, function(tx)
+          tx:set("comments", { "Preserve the launch checklist", "Recheck the migration" })
+          tx:set("decision", "changes requested")
+        end)
+        assert(#held:get("comments") == 2)
+        held:set("last_viewed", "today")
+        second:delete("title")
+        assert(held:get("title") == nil and second:get("last_viewed") == "today")
+
+        local ok = pcall(function()
+          persist.transaction({ name = "review" }, function(tx)
+            tx:set("uncommitted", "aborted")
+            held:set("external", true)
+          end)
+        end)
+        assert(not ok and second:get("external") and held:get("uncommitted") == nil)
+        local migrated = persist.open("review", {
+          version = 2,
+          migrations = {{ from = 1, to = 2, transform = function(old)
+            old.migrated = true
+            return old
+          end }},
+        })
+        assert(migrated:get("migrated"))
+        assert(not pcall(function() held:set("obsolete", 1) end))
+        assert(not pcall(function() second:delete("decision") end))
+        "#,
+    )
+    .expect("independent Lua store handles");
+
+    let path = surface_path(&host, "state").join("review.json");
+    let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({
+            "version": 2,
+            "data": {
+                "comments": ["Preserve the launch checklist", "Recheck the migration"],
+                "decision": "changes requested",
+                "last_viewed": "today",
+                "external": true,
+                "migrated": true
+            }
+        })
+    );
+}
+
 fn read_tree_text(path: &std::path::Path) -> String {
     let mut out = String::new();
     let Ok(entries) = std::fs::read_dir(path) else {

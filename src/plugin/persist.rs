@@ -4,7 +4,7 @@
 //! file's `version` doesn't match the requested `version`.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 #[derive(Debug)]
 pub enum PersistError {
+    Changed,
     Io(io::Error),
     Json(serde_json::Error),
     NoMigration { from: u32, to: u32 },
@@ -21,6 +22,10 @@ pub enum PersistError {
 impl std::fmt::Display for PersistError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Changed => write!(
+                f,
+                "the store changed during this operation; reopen it and retry"
+            ),
             Self::Io(e) => write!(f, "io: {e}"),
             Self::Json(e) => write!(f, "json: {e}"),
             Self::NoMigration { from, to } => {
@@ -73,7 +78,7 @@ impl Migration {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoreFile {
     pub version: u32,
     pub data: Value,
@@ -82,7 +87,15 @@ pub struct StoreFile {
 pub struct PersistStore {
     path: PathBuf,
     version: u32,
-    data: Value,
+}
+
+impl StoreFile {
+    pub fn empty(version: u32) -> Self {
+        Self {
+            version,
+            data: json!({}),
+        }
+    }
 }
 
 impl PersistStore {
@@ -91,30 +104,20 @@ impl PersistStore {
         target_version: u32,
         migrations: &[Migration],
     ) -> Result<Self, PersistError> {
-        let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        let mut file = load_store_file_or_default(&path, target_version)?;
-
+        let path = path.as_ref();
+        let initial = store_snapshot(path)?;
+        let mut file = initial
+            .clone()
+            .unwrap_or_else(|| StoreFile::empty(target_version));
         while file.version < target_version {
-            let m = migrations.iter().find(|m| m.from == file.version).ok_or(
-                PersistError::NoMigration {
+            let m = migrations
+                .iter()
+                .find(|m| m.from == file.version && m.to > m.from && m.to <= target_version)
+                .ok_or(PersistError::NoMigration {
                     from: file.version,
                     to: target_version,
-                },
-            )?;
-            // A migration that doesn't advance the version (`to <= from`) would
-            // loop forever — the next iteration finds the same migration again.
-            if m.to <= file.version {
-                return Err(PersistError::NoMigration {
-                    from: file.version,
-                    to: target_version,
-                });
-            }
-            let migrated = (m.transform)(std::mem::take(&mut file.data));
-            file.data = migrated;
+                })?;
+            file.data = (m.transform)(file.data);
             file.version = m.to;
         }
         if file.version != target_version {
@@ -123,93 +126,139 @@ impl PersistStore {
                 to: target_version,
             });
         }
-
-        write_store_file_atomic(&path, &file)?;
-
-        Ok(Self {
-            path,
-            version: file.version,
-            data: file.data,
-        })
+        Self::open_migrated(path, initial.as_ref(), &file)
     }
 
-    /// Construct a `PersistStore` from already-loaded state. Used by the
-    /// Lua surface where migrations run inline (calling Lua functions)
-    /// and the resulting state is then handed to this constructor.
-    pub fn from_loaded(path: PathBuf, version: u32, data: Value) -> Self {
-        Self {
-            path,
-            version,
-            data,
+    pub fn open_migrated(
+        path: &Path,
+        initial: Option<&StoreFile>,
+        file: &StoreFile,
+    ) -> Result<Self, PersistError> {
+        match initial {
+            None => {
+                let _lock = lock_store(path)?;
+                match read_store(path)? {
+                    None => write_store_atomic(path, file)?,
+                    Some(latest) if latest.version == file.version => {}
+                    Some(_) => return Err(PersistError::Changed),
+                }
+            }
+            Some(before) if before != file => commit_snapshot(path, initial, file)?,
+            Some(_) => {}
         }
+        Ok(Self {
+            path: path.to_owned(),
+            version: file.version,
+        })
     }
 
     pub fn version(&self) -> u32 {
         self.version
     }
 
-    pub fn get_value(&self, key: &str) -> Option<Value> {
-        self.data.get(key).cloned()
+    fn current(&self) -> Result<StoreFile, PersistError> {
+        read_store(&self.path)?
+            .filter(|file| file.version == self.version)
+            .ok_or(PersistError::Changed)
     }
 
-    pub fn set_value(&mut self, key: &str, value: Value) -> Result<(), PersistError> {
-        if let Value::Object(map) = &mut self.data {
-            map.insert(key.to_string(), value);
-        } else {
-            self.data = json!({ key: value });
-        }
-        let file = StoreFile {
-            version: self.version,
-            data: self.data.clone(),
-        };
-        write_store_file_atomic(&self.path, &file)?;
-        Ok(())
+    pub fn get_value(&self, key: &str) -> Result<Option<Value>, PersistError> {
+        // Writers replace the JSON file atomically, so a reader sees one complete version.
+        Ok(self.current()?.data.get(key).cloned())
     }
 
-    pub fn delete_value(&mut self, key: &str) -> Result<(), PersistError> {
-        if let Value::Object(map) = &mut self.data {
-            map.remove(key);
-        }
-        let file = StoreFile {
-            version: self.version,
-            data: self.data.clone(),
-        };
-        write_store_file_atomic(&self.path, &file)?;
-        Ok(())
+    fn edit(&self, update: impl FnOnce(&mut Value)) -> Result<(), PersistError> {
+        let _lock = lock_store(&self.path)?;
+        let mut file = self.current()?;
+        update(&mut file.data);
+        write_store_atomic(&self.path, &file)
+    }
+
+    pub fn set_value(&self, key: &str, value: Value) -> Result<(), PersistError> {
+        self.edit(|data| set_key(data, key, value))
+    }
+
+    pub fn delete_value(&self, key: &str) -> Result<(), PersistError> {
+        self.edit(|data| {
+            if let Some(map) = data.as_object_mut() {
+                map.remove(key);
+            }
+        })
     }
 }
 
-pub fn load_store_file_or_default(
-    path: &Path,
-    target_version: u32,
-) -> Result<StoreFile, PersistError> {
-    if !path.exists() {
-        return Ok(StoreFile {
-            version: target_version,
-            data: json!({}),
-        });
+pub fn set_key(data: &mut Value, key: &str, value: Value) {
+    if !data.is_object() {
+        *data = json!({});
     }
-    let raw = fs::read_to_string(path)?;
-    match serde_json::from_str::<StoreFile>(&raw) {
-        Ok(file) => Ok(file),
-        Err(_) => {
-            backup_corrupt_file(path)?;
-            Ok(StoreFile {
-                version: target_version,
-                data: json!({}),
-            })
-        }
-    }
+    data[key] = value;
 }
 
-pub fn write_store_file_atomic(path: &Path, file: &StoreFile) -> Result<(), PersistError> {
+// Lock a stable sibling. Replacing the JSON file must not replace its lock.
+// No Lua callback or migration runs while this file is locked.
+fn lock_store(path: &Path) -> Result<fs::File, PersistError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let raw = serde_json::to_string_pretty(file)?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, raw)?;
-    fs::rename(tmp, path)?;
+    let guard = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("json.lock"))?;
+    guard.lock()?;
+    Ok(guard)
+}
+
+fn read_store(path: &Path) -> Result<Option<StoreFile>, PersistError> {
+    match fs::read(path) {
+        Ok(raw) => Ok(Some(serde_json::from_slice(&raw)?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn store_snapshot(path: &Path) -> Result<Option<StoreFile>, PersistError> {
+    let _lock = lock_store(path)?;
+    match read_store(path) {
+        Err(PersistError::Json(_)) => {
+            backup_corrupt_file(path)?;
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
+/// Transactions and migrations run against a snapshot. Fail on a conflicting
+/// write instead of replaying arbitrary plugin code or overwriting its result.
+pub fn commit_snapshot(
+    path: &Path,
+    initial: Option<&StoreFile>,
+    file: &StoreFile,
+) -> Result<(), PersistError> {
+    let _lock = lock_store(path)?;
+    let latest = read_store(path)?;
+    if latest.as_ref() != initial {
+        return Err(PersistError::Changed);
+    }
+    if latest.as_ref() != Some(file) {
+        write_store_atomic(path, file)?;
+    }
+    Ok(())
+}
+
+fn write_store_atomic(path: &Path, file: &StoreFile) -> Result<(), PersistError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    if let Ok(existing) = fs::metadata(path) {
+        tmp.as_file().set_permissions(existing.permissions())?;
+    }
+    serde_json::to_writer_pretty(tmp.as_file_mut(), file)?;
+    tmp.flush()?;
+    tmp.persist(path).map_err(|e| PersistError::Io(e.error))?;
     Ok(())
 }
 
@@ -247,19 +296,41 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = PersistStore::open(dir.path().join("state.json"), 1, &[]).unwrap();
         assert_eq!(store.version(), 1);
-        assert!(store.get_value("missing").is_none());
+        assert!(store.get_value("missing").unwrap().is_none());
     }
 
     #[test]
     fn set_then_get_round_trips() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("state.json");
-        let mut store = PersistStore::open(&path, 1, &[]).unwrap();
+        let store = PersistStore::open(&path, 1, &[]).unwrap();
         store.set_value("n", json!(42)).unwrap();
-        assert_eq!(store.get_value("n"), Some(json!(42)));
+        assert_eq!(store.get_value("n").unwrap(), Some(json!(42)));
 
         let store2 = PersistStore::open(&path, 1, &[]).unwrap();
-        assert_eq!(store2.get_value("n"), Some(json!(42)));
+        assert_eq!(store2.get_value("n").unwrap(), Some(json!(42)));
+    }
+
+    #[test]
+    fn concurrent_handles_preserve_each_others_keys() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for index in 0..8 {
+                let path = &path;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let store = PersistStore::open(path, 1, &[]).unwrap();
+                    store.set_value(&index.to_string(), json!(index)).unwrap();
+                });
+            }
+        });
+        let data = read_store(&path).unwrap().unwrap().data;
+        for index in 0..8 {
+            assert_eq!(data[index.to_string()], json!(index));
+        }
     }
 
     #[test]
@@ -277,7 +348,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(store.version(), 2);
-        assert_eq!(store.get_value("n"), Some(json!(5)));
+        assert_eq!(store.get_value("n").unwrap(), Some(json!(5)));
     }
 
     #[test]
