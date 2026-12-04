@@ -3,7 +3,10 @@ use std::path::Path;
 use super::process::spawn_git_command;
 use crate::core::WorktreeInfo;
 use crate::services::git::helpers::{command_dir, process_output_detail, wrap_git2_error};
-use crate::services::{git_detect::primary_repository_path, git_error::GitError};
+use crate::services::{
+    git_detect::{open_repository, primary_repository_path},
+    git_error::GitError,
+};
 
 use super::hooks::{self, PostHook};
 use super::GitService;
@@ -12,7 +15,7 @@ pub(super) fn list_worktrees(service: &GitService) -> Result<Vec<WorktreeInfo>, 
     let mut results = Vec::new();
 
     let primary_path = primary_repository_path(&service.repo)?;
-    let primary = git2::Repository::open(&primary_path)
+    let primary = open_repository(&primary_path)
         .map_err(|e| wrap_git2_error("open primary repository", e))?;
     let (primary_head, primary_branch) = head_info_for_workdir(&primary_path)?;
     results.push(WorktreeInfo {
@@ -80,9 +83,14 @@ pub(super) fn list_worktrees(service: &GitService) -> Result<Vec<WorktreeInfo>, 
 }
 
 fn head_info_for_workdir(path: &Path) -> Result<(String, String), GitError> {
-    let repo = git2::Repository::open(path)
+    let repo = open_repository(path)
         .map_err(|e| wrap_git2_error(&format!("open workdir '{}'", path.display()), e))?;
-    if repo.is_bare() {
+    if repo.is_bare()
+        && repo
+            .config()
+            .and_then(|c| c.get_bool("core.bare"))
+            .unwrap_or(true)
+    {
         return Ok((String::new(), String::new()));
     }
     let head = repo.head().ok();
@@ -183,7 +191,7 @@ pub(super) fn add_worktree(
             )));
         }
     }
-    let primary = git2::Repository::open(primary_repository_path(&service.repo)?)
+    let primary = open_repository(&primary_repository_path(&service.repo)?)
         .map_err(|e| wrap_git2_error("open primary repository", e))?;
     let admin = primary.path().join("worktrees").join(name);
     if admin.exists() {

@@ -195,7 +195,7 @@ pub struct GitService {
 
 impl GitService {
     pub fn open(path: &str) -> Result<Self, git2::Error> {
-        let repo = Repository::open(path)?;
+        let repo = super::git_detect::open_repository(std::path::Path::new(path))?;
         Ok(Self { repo })
     }
 

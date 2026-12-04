@@ -115,11 +115,29 @@ fn run_git_version(path: &Path) -> Option<String> {
     }
 }
 
+/// Opening a separate Git directory directly makes libgit2 guess its parent
+/// as the working tree. Git does not record a reverse link for
+/// `git init --separate-git-dir`. Use a metadata-only handle when the
+/// inferred directory does not actually point back to this repository.
+pub(super) fn open_repository(path: &Path) -> Result<git2::Repository, git2::Error> {
+    let repo = git2::Repository::open(path)?;
+    if let Some(workdir) = repo.workdir() {
+        if path.canonicalize().ok() == repo.path().canonicalize().ok()
+            && !git2::Repository::open(workdir.join(".git")).is_ok_and(|candidate| {
+                candidate.path().canonicalize().ok() == repo.path().canonicalize().ok()
+            })
+        {
+            return git2::Repository::open_bare(repo.path());
+        }
+    }
+    Ok(repo)
+}
+
 /// Given any workdir (primary repo dir OR a secondary worktree dir), return
 /// `(primary_workdir, active_workdir)`.
 ///
-/// - `primary_workdir` is the original repository's workdir (where `.git` is a
-///   directory).
+/// - `primary_workdir` is the primary working tree when discoverable, or its
+///   Git directory when the primary is bare or stored separately.
 /// - `active_workdir` is the caller-supplied path, canonicalized.
 ///
 /// Both paths are returned canonicalized so hashmap / equality compares line
@@ -129,7 +147,7 @@ pub fn resolve_primary_and_active(path: &Path) -> Result<(PathBuf, PathBuf), Git
         .canonicalize()
         .map_err(|e| GitError::Other(format!("canonicalize '{}': {e}", path.display())))?;
 
-    let repo = git2::Repository::open(&canonical_active).map_err(|e| {
+    let repo = open_repository(&canonical_active).map_err(|e| {
         GitError::Other(format!(
             "open repo at '{}': {}",
             canonical_active.display(),
@@ -147,9 +165,8 @@ pub(super) fn primary_repository_path(repo: &git2::Repository) -> Result<PathBuf
     let primary = if repo.is_worktree() {
         let common = std::fs::read_to_string(repo.path().join("commondir"))
             .map_err(|e| GitError::Other(format!("read worktree common directory: {e}")))?;
-        common_repo =
-            git2::Repository::open(repo.path().join(common.trim_end_matches(['\r', '\n'])))
-                .map_err(|e| GitError::Other(format!("open worktree common directory: {e}")))?;
+        common_repo = open_repository(&repo.path().join(common.trim_end_matches(['\r', '\n'])))
+            .map_err(|e| GitError::Other(format!("open worktree common directory: {e}")))?;
         &common_repo
     } else {
         repo
@@ -169,6 +186,57 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn linked_worktree_with_separate_metadata_never_targets_its_enclosing_repository() {
+        use crate::services::git::GitService;
+        use crate::services::test_support::{commit_all, write_file};
+        let temp = tempfile::tempdir().unwrap();
+        let other = temp.path().join("unrelated");
+        let primary = temp.path().join("project");
+        let metadata = other.join("metadata");
+        let linked = temp.path().join("linked");
+        let created = temp.path().join("created");
+        let outer = git2::Repository::init(&other).unwrap();
+        write_file(&other, "outer", "different history");
+        let outer_id = commit_all(&outer, "outer commit");
+        let status = Command::new("git")
+            .args(["init", "-q", "-b", "main", "--separate-git-dir"])
+            .arg(&metadata)
+            .arg(&primary)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let project = git2::Repository::open(&primary).unwrap();
+        write_file(&primary, "inner", "intended history");
+        let inner_id = commit_all(&project, "inner commit");
+        assert_ne!(inner_id, outer_id);
+        let service = GitService::open(primary.to_str().unwrap()).unwrap();
+        service
+            .add_worktree(&linked, Some("linked"), "refs/heads/main")
+            .unwrap();
+        let (identity, active) = resolve_primary_and_active(&linked).unwrap();
+        assert_eq!(identity, metadata.canonicalize().unwrap());
+        assert_eq!(active, linked.canonicalize().unwrap());
+        let gateway = GitService::open(identity.to_str().unwrap()).unwrap();
+        assert!(gateway
+            .list_worktrees()
+            .unwrap()
+            .iter()
+            .any(|w| w.is_primary && w.branch_name == "main"));
+        gateway
+            .add_worktree(&created, Some("created"), "refs/heads/main")
+            .unwrap();
+        assert_eq!(
+            git2::Repository::open(&created)
+                .unwrap()
+                .head()
+                .unwrap()
+                .target(),
+            Some(inner_id)
+        );
+        assert!(outer.refname_to_id("refs/heads/created").is_err());
     }
 
     #[test]

@@ -288,8 +288,13 @@ fn native_file_diff(
         _scratch = tempfile::tempdir().map_err(|e| GitError::Other(e.to_string()))?;
         let index = _scratch.path().join("index");
         let mut setup = Command::new("git");
+        let mut hooks = std::ffi::OsString::from("core.hooksPath=");
+        hooks.push(_scratch.path().join("no-hooks"));
         setup
             .current_dir(&dir)
+            .arg("-c")
+            .arg(hooks)
+            .args(["-c", "core.splitIndex=false"])
             .env("GIT_INDEX_FILE", &index)
             .arg("--literal-pathspecs");
         if let Some((id, mode)) = super::helpers::index_entry(repo, old) {
@@ -1087,6 +1092,25 @@ mod tests {
             new_lineno: None,
             segments: Vec::new(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn previewing_an_untracked_text_file_does_not_run_index_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+        let (temp, repo) = init_test_repo("untracked_preview_hook");
+        write_file(&temp.path, ".gitattributes", "*.txt text\n");
+        write_file(&temp.path, "draft.txt", "preview only\n");
+        let hook = repo.path().join("hooks/post-index-change");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\ntouch .git/index-hook-ran\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let diff = service.load_working_tree_diff("draft.txt", false).unwrap();
+        assert_eq!(diff.new_file_content.as_deref(), Some("preview only\n"));
+        assert!(!repo.path().join("index-hook-ran").exists());
+        service.stage_file("draft.txt").unwrap();
+        assert!(repo.path().join("index-hook-ran").exists());
     }
 
     #[test]
