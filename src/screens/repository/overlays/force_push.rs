@@ -58,6 +58,7 @@ mod tests {
     #[test]
     fn builds_native_force_push_dialog() {
         let dialog = dialog(crate::services::git::PushTarget {
+            rejected_url_id: None,
             remote_branch: "main".into(),
             local_branch: "main".into(),
             remote_name: "origin".into(),

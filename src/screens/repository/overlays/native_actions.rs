@@ -627,6 +627,7 @@ pub(super) fn confirm_set_upstream(
         git_write_work(move || {
             repository
                 .push_and_set_upstream(&crate::services::git::PushTarget {
+                    rejected_url_id: None,
                     local_branch,
                     remote_name,
                     remote_branch,

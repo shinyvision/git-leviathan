@@ -48,9 +48,6 @@ pub(super) fn stash_command(
     service: &GitService,
     command: &[&str],
 ) -> Result<std::process::Output, GitError> {
-    if command.starts_with(&["stash", "push"]) {
-        super::working_tree::protect_checkout_obstructions(service)?;
-    }
     let mut args = Vec::new();
     if service.repo.signature().is_err() {
         args.extend([
@@ -61,7 +58,37 @@ pub(super) fn stash_command(
         ]);
     }
     args.extend_from_slice(command);
-    spawn_git_command(&command_dir(&service.repo)?, &args, "save local changes")
+    run_stash_command(service, &args, command.starts_with(&["stash", "push"]))
+}
+
+pub(super) fn run_stash_command(
+    service: &GitService,
+    args: &[&str],
+    push: bool,
+) -> Result<std::process::Output, GitError> {
+    let dir = command_dir(&service.repo)?;
+    let mut args = args.to_owned();
+    if push {
+        super::working_tree::protect_checkout_obstructions(service)?;
+        let flags = spawn_git_command(
+            &dir,
+            &["ls-files", "--cached", "-v", "-z"],
+            "inspect hidden index entries",
+        )?;
+        if !flags.status.success() {
+            return Err(GitError::Other(process_output_detail(&flags)));
+        }
+        if flags
+            .stdout
+            .split(|b| *b == 0)
+            .any(|entry| entry.first().is_some_and(u8::is_ascii_lowercase))
+        {
+            // A whole-tree stash runs reset --hard after storing the visible
+            // changes. The path-limited form leaves assume-unchanged drafts in place.
+            args.extend(["--", "."]);
+        }
+    }
+    spawn_git_command(&dir, &args, "save local changes")
 }
 
 fn wait_for_clean_workdir(service: &GitService) -> bool {
@@ -118,14 +145,7 @@ pub(super) fn restore_stash(service: &GitService, stash: Option<Oid>, context: &
         match apply_autostash(service, &repo_dir, stash)? {
             stashes::StashApplyStatus::Applied => Ok(()),
             stashes::StashApplyStatus::Conflicted => {
-                let output = spawn_git_command(
-                    &repo_dir,
-                    &["reset", "--hard", "HEAD"],
-                    "reset after failed stash restore",
-                )?;
-                if !output.status.success() {
-                    return Err(GitError::Other(process_output_detail(&output)));
-                }
+                super::working_tree::discard_tracked_changes(service)?;
                 Err(GitError::Other(
                     "the local changes conflicted with the checked-out files".into(),
                 ))
@@ -142,6 +162,57 @@ pub(super) fn restore_stash(service: &GitService, stash: Option<Oid>, context: &
 mod tests {
     use super::*;
     use crate::services::test_support::{init_test_repo, write_file};
+
+    #[test]
+    fn stashing_and_cleaning_up_a_conflict_preserve_assume_unchanged_files() {
+        use crate::services::test_support::{commit_all, configure_test_signature};
+        let (temp, repo) = init_test_repo("assume_unchanged_conflict");
+        configure_test_signature(&repo);
+        write_file(&temp.path, "settings", "base");
+        commit_all(&repo, "settings");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let flag = spawn_git_command(
+            temp.path_str(),
+            &["update-index", "--assume-unchanged", "settings"],
+            "set flag",
+        )
+        .unwrap();
+        assert!(flag.status.success());
+        write_file(&temp.path, "settings", "private draft");
+        write_file(&temp.path, "tracked.txt", "my edit");
+        let stash = maybe_stash_workdir(&mut service, "before change")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read(temp.path.join("settings")).unwrap(),
+            b"private draft"
+        );
+        write_file(&temp.path, "tracked.txt", "different edit");
+        let added = spawn_git_command(
+            temp.path_str(),
+            &["add", "--", "tracked.txt"],
+            "stage selected file",
+        )
+        .unwrap();
+        assert!(added.status.success());
+        let committed = spawn_git_command(
+            temp.path_str(),
+            &["commit", "-m", "different edit"],
+            "commit fixture",
+        )
+        .unwrap();
+        assert!(committed.status.success());
+        restore_stash(&service, Some(stash), "test");
+        assert_eq!(
+            std::fs::read(temp.path.join("settings")).unwrap(),
+            b"private draft"
+        );
+        assert_eq!(
+            std::fs::read(temp.path.join("tracked.txt")).unwrap(),
+            b"different edit"
+        );
+        assert_eq!(repo.refname_to_id("refs/stash").unwrap(), stash);
+    }
 
     #[test]
     fn restoring_an_autostash_preserves_the_index_and_a_newer_stash() {

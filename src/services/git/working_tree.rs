@@ -837,6 +837,14 @@ pub(super) fn protect_checkout_obstructions(service: &GitService) -> Result<(), 
 }
 
 pub(super) fn discard_all_dirty_changes(service: &mut GitService) -> Result<(), GitError> {
+    discard_changes(service, true)
+}
+
+pub(super) fn discard_tracked_changes(service: &GitService) -> Result<(), GitError> {
+    discard_changes(service, false)
+}
+
+fn discard_changes(service: &GitService, include_untracked: bool) -> Result<(), GitError> {
     let repo_dir = command_dir(&service.repo)?;
     protect_checkout_obstructions(service)?;
     let workdir = Path::new(&repo_dir);
@@ -844,6 +852,7 @@ pub(super) fn discard_all_dirty_changes(service: &mut GitService) -> Result<(), 
     let tree = view.head()?;
     let mut paths: Vec<_> = native_status(&service.repo, false)?
         .into_iter()
+        .filter(|row| include_untracked || row.xy != *b"??")
         .map(|r| super::paths::native(r.path.trim_end_matches('/')))
         .collect();
     // Only check out files actually reported by Git. A whole-tree hard

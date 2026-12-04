@@ -15,6 +15,8 @@ pub struct PushTarget {
     pub local_branch: String,
     pub remote_name: String,
     pub remote_branch: String,
+    /// Fingerprint of the endpoint that rejected this push.
+    pub rejected_url_id: Option<String>,
 }
 
 pub enum PushOutcome {
@@ -56,6 +58,7 @@ pub(super) fn push_current_branch(service: &GitService) -> Result<PushOutcome, G
     run_git_push(
         service,
         PushTarget {
+            rejected_url_id: None,
             local_branch,
             remote_name,
             remote_branch,
@@ -116,7 +119,7 @@ fn push_configured_branch(
                 remote_name: remote.into(),
             }));
         }
-        return push_result(&output, branch, remote, true).map(Some);
+        return push_result(service, &output, branch, remote, true).map(Some);
     }
     // Git resolves wildcard refspecs, shorthand names, HEAD, matching
     // branches and custom namespaces against the advertised remote refs.
@@ -183,7 +186,7 @@ fn push_configured_branch(
         Some(NETWORK_TIMEOUT),
         &[("LC_ALL", "C")],
     )?;
-    push_result(&output, branch, remote, specs.len() == 1).map(Some)
+    push_result(service, &output, branch, remote, specs.len() == 1).map(Some)
 }
 
 pub(super) fn push_and_set_upstream(
@@ -220,6 +223,7 @@ pub(super) fn push_ref_to_remote(
     run_git_push(
         service,
         PushTarget {
+            rejected_url_id: None,
             remote_branch: local_branch.clone(),
             local_branch,
             remote_name: remote_name.to_owned(),
@@ -250,13 +254,20 @@ pub(super) fn pull_current_branch(
     // Prefer a fast-forward and create a merge only for divergent histories.
     let mut args = vec!["pull", "--no-rebase", "--ff", "--no-edit"];
     let ref_name;
+    let endpoint;
+    let mut set_upstream = None;
     if let Some(target) = target {
         require_current_branch(service, &target.local_branch)?;
+        endpoint = recovery_remote(service, target, false)?;
         if !has_upstream_config(service, target)? {
-            args.push("--set-upstream");
+            if endpoint == target.remote_name {
+                args.push("--set-upstream");
+            } else {
+                set_upstream = Some(target);
+            }
         }
         ref_name = format!("refs/heads/{}", target.remote_branch);
-        args.extend(["--", &target.remote_name, &ref_name]);
+        args.extend(["--", &endpoint, &ref_name]);
     }
     let output = spawn_git_command_with_timeout(
         &command_dir(&service.repo)?,
@@ -268,6 +279,9 @@ pub(super) fn pull_current_branch(
         || (service.repo.state() == git2::RepositoryState::Merge
             && index_has_conflicts(&service.repo))
     {
+        if let Some(target) = set_upstream {
+            save_named_upstream(service, target)?;
+        }
         Ok(())
     } else {
         Err(GitError::Other(format!(
@@ -275,6 +289,77 @@ pub(super) fn pull_current_branch(
             process_output_detail(&output)
         )))
     }
+}
+
+fn url_id(url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(url.as_bytes()))
+}
+
+fn remote_urls(service: &GitService, remote: &str, push: bool) -> Result<Vec<String>, GitError> {
+    if remote == "." {
+        return Ok(vec![".".into()]);
+    }
+    let mut args = vec!["remote", "get-url"];
+    if push {
+        args.extend(["--push", "--all"]);
+    }
+    args.extend(["--", remote]);
+    let output =
+        super::process::spawn_git_command(&command_dir(&service.repo)?, &args, "read remote URLs")?;
+    if !output.status.success() {
+        return Err(GitError::Other(process_output_detail(&output)));
+    }
+    Ok(std::str::from_utf8(&output.stdout)
+        .map_err(|_| GitError::Other("remote URL is not UTF-8".into()))?
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Use the named remote when it still routes to the rejected endpoint.
+/// Otherwise address that URL directly, preserving the ordinary toolbar Pull.
+fn recovery_remote(
+    service: &GitService,
+    target: &PushTarget,
+    pushing: bool,
+) -> Result<String, GitError> {
+    let Some(id) = &target.rejected_url_id else {
+        return Ok(target.remote_name.clone());
+    };
+    let urls = remote_urls(service, &target.remote_name, true)?;
+    let url = urls.iter().find(|url| &url_id(url) == id).ok_or_else(|| {
+        GitError::Other("the rejected push destination has changed; retry the push".into())
+    })?;
+    let named_matches = if pushing {
+        urls.iter().all(|other| other == url)
+    } else {
+        remote_urls(service, &target.remote_name, false)?.first() == Some(url)
+    };
+    Ok(if named_matches {
+        target.remote_name.clone()
+    } else {
+        url.clone()
+    })
+}
+
+fn save_named_upstream(service: &GitService, target: &PushTarget) -> Result<(), GitError> {
+    let mut config = service
+        .repo
+        .config()
+        .map_err(|e| wrap_git2_error("open branch configuration", e))?;
+    config
+        .set_str(
+            &format!("branch.{}.remote", target.local_branch),
+            &target.remote_name,
+        )
+        .and_then(|_| {
+            config.set_str(
+                &format!("branch.{}.merge", target.local_branch),
+                &format!("refs/heads/{}", target.remote_branch),
+            )
+        })
+        .map_err(|e| wrap_git2_error("save upstream after integrating the push destination", e))
 }
 
 fn current_branch_shorthand(service: &GitService) -> Result<String, GitError> {
@@ -415,18 +500,28 @@ fn run_git_push(
         "refs/heads/{}:refs/heads/{}",
         target.local_branch, target.remote_branch
     );
+    let endpoint = if matches!(mode, PushMode::Force) {
+        recovery_remote(service, &target, true)?
+    } else {
+        target.remote_name.clone()
+    };
+    let mut set_upstream = false;
     let mut args = vec!["push", "--porcelain"];
     match mode {
         PushMode::Normal => (),
         PushMode::Force => {
             args.push("--force");
             if !has_upstream_config(service, &target)? {
-                args.push("--set-upstream");
+                if endpoint == target.remote_name {
+                    args.push("--set-upstream");
+                } else {
+                    set_upstream = true;
+                }
             }
         }
         PushMode::SetUpstream => args.push("--set-upstream"),
     }
-    args.extend(["--", &target.remote_name, &refspec]);
+    args.extend(["--", &endpoint, &refspec]);
     // Git translates even the rejection reason in --porcelain output.
     let output = run_git_command(
         &command_dir(&service.repo)?,
@@ -435,7 +530,11 @@ fn run_git_push(
         Some(NETWORK_TIMEOUT),
         &[("LC_ALL", "C")],
     )?;
+    if output.status.success() && set_upstream {
+        save_named_upstream(service, &target)?;
+    }
     push_result(
+        service,
         &output,
         &target.local_branch,
         &target.remote_name,
@@ -444,6 +543,7 @@ fn run_git_push(
 }
 
 fn push_result(
+    service: &GitService,
     output: &std::process::Output,
     branch: &str,
     remote: &str,
@@ -454,7 +554,13 @@ fn push_result(
     }
     if offer_force {
         let source = format!("refs/heads/{branch}:refs/heads/");
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut endpoint = None;
+        for line in stdout.lines() {
+            if let Some(url) = line.strip_prefix("To ") {
+                endpoint = Some(url);
+                continue;
+            }
             let Some((refs, reason)) = line
                 .strip_prefix("!\t")
                 .and_then(|row| row.split_once('\t'))
@@ -466,7 +572,21 @@ fn push_result(
                 "[rejected] (non-fast-forward)" | "[rejected] (fetch first)"
             ) {
                 if let Some(destination) = refs.strip_prefix(&source) {
+                    let urls = remote_urls(service, remote, true)?;
+                    let url = match urls.as_slice() {
+                        [single] => single,
+                        _ => urls
+                            .iter()
+                            .find(|url| Some(url.as_str()) == endpoint)
+                            .ok_or_else(|| {
+                                GitError::Other(
+                                    "push rejected; Git did not identify a unique push destination"
+                                        .into(),
+                                )
+                            })?,
+                    };
                     return Ok(PushOutcome::BehindRemote(PushTarget {
+                        rejected_url_id: Some(url_id(url)),
                         local_branch: branch.into(),
                         remote_name: remote.into(),
                         remote_branch: destination.into(),
@@ -630,6 +750,7 @@ mod tests {
         create_branch(&repo, "other");
         push_refspec(&repo, "fork", "refs/heads/other:refs/heads/other");
         let target = PushTarget {
+            rejected_url_id: None,
             local_branch: "main".into(),
             remote_name: "fork".into(),
             remote_branch: "review/topic".into(),
@@ -668,12 +789,90 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(
-            matches!(push_current_branch(&service).unwrap(), PushOutcome::BehindRemote(rejected) if rejected == target)
+        let PushOutcome::BehindRemote(rejected) = push_current_branch(&service).unwrap() else {
+            panic!("expected a rejected push")
+        };
+        assert_eq!(
+            rejected,
+            PushTarget {
+                rejected_url_id: Some(url_id(&remote_urls(&service, "fork", true).unwrap()[0])),
+                ..target.clone()
+            }
         );
         force_push_current_branch(&service, &target).unwrap();
         assert_eq!(bare_branch_target(remote.path_str(), "review/topic"), base);
         assert_eq!(bare_branch_target(remote.path_str(), "other"), base);
+    }
+
+    #[test]
+    fn rejected_push_recovery_pulls_from_the_writer_and_checks_for_config_changes() {
+        let (temp, repo) = init_test_repo("push_recovery_urls");
+        crate::services::test_support::configure_test_signature(&repo);
+        ensure_main_checked_out(&repo);
+        let (reader, _) = init_bare_test_repo("recovery_reader");
+        let (writer, _) = init_bare_test_repo("recovery_writer");
+        add_file_remote(&repo, "origin", reader.path_str());
+        push_refspec(&repo, "origin", "refs/heads/main:refs/heads/main");
+        repo.remote_set_pushurl("origin", Some(writer.path_str()))
+            .unwrap();
+        create_branch(&repo, "publisher");
+        checkout_branch_for_setup(&repo, "publisher");
+        write_file(&temp.path, "writer", "writer only");
+        let remote_tip = commit_all(&repo, "writer");
+        let publish = super::super::process::spawn_git_command(
+            temp.path_str(),
+            &[
+                "push",
+                writer.path_str(),
+                "refs/heads/publisher:refs/heads/main",
+            ],
+            "publish independent tip",
+        )
+        .unwrap();
+        assert!(publish.status.success());
+        assert_eq!(bare_branch_target(writer.path_str(), "main"), remote_tip);
+
+        checkout_branch_for_setup(&repo, "main");
+        write_file(&temp.path, "local", "local only");
+        let before = commit_all(&repo, "local");
+        let service = GitService::open(temp.path_str()).unwrap();
+        let request = PushTarget {
+            local_branch: "main".into(),
+            remote_branch: "main".into(),
+            remote_name: "origin".into(),
+            rejected_url_id: None,
+        };
+        let PushOutcome::BehindRemote(target) = push_and_set_upstream(&service, &request).unwrap()
+        else {
+            panic!("expected rejection");
+        };
+        repo.remote_set_pushurl("origin", Some(reader.path_str()))
+            .unwrap();
+        assert!(pull_current_branch(&service, Some(&target)).is_err());
+        assert_eq!(repo.head().unwrap().target(), Some(before));
+        repo.remote_set_pushurl("origin", Some(writer.path_str()))
+            .unwrap();
+        pull_current_branch(&service, Some(&target)).unwrap();
+        assert_eq!(
+            repo.head()
+                .unwrap()
+                .peel_to_commit()
+                .unwrap()
+                .parent_id(1)
+                .unwrap(),
+            remote_tip
+        );
+        assert_eq!(
+            repo.config()
+                .unwrap()
+                .get_string("branch.main.remote")
+                .unwrap(),
+            "origin"
+        );
+        assert!(matches!(
+            push_current_branch(&service).unwrap(),
+            PushOutcome::Pushed
+        ));
     }
 
     #[test]
@@ -701,12 +900,21 @@ mod tests {
             .unwrap();
         let service = GitService::open(temp.path_str()).unwrap();
         let target = PushTarget {
+            rejected_url_id: None,
             local_branch: "main".into(),
             remote_name: "fork".into(),
             remote_branch: "review/topic".into(),
         };
-        assert!(
-            matches!(push_and_set_upstream(&service, &target).unwrap(), PushOutcome::BehindRemote(rejected) if rejected == target)
+        let PushOutcome::BehindRemote(rejected) = push_and_set_upstream(&service, &target).unwrap()
+        else {
+            panic!("expected a rejected push")
+        };
+        assert_eq!(
+            rejected,
+            PushTarget {
+                rejected_url_id: Some(url_id(&remote_urls(&service, "fork", true).unwrap()[0])),
+                ..target.clone()
+            }
         );
         pull_current_branch(&service, Some(&target)).unwrap();
         assert_eq!(

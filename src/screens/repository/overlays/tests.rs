@@ -334,6 +334,7 @@ fn native_dialog_button_press_never_routes_plugin_callback() {
 fn push_behind_force_push_requested_opens_force_push_toolbar_dialog() {
     let mut m = OverlayManager::new();
     m.open_toolbar_dialog(push_behind::dialog(crate::services::git::PushTarget {
+        rejected_url_id: Some("selected-endpoint".into()),
         local_branch: "main".into(),
         remote_branch: "main".into(),
         remote_name: "origin".into(),
@@ -350,6 +351,12 @@ fn push_behind_force_push_requested_opens_force_push_toolbar_dialog() {
 
     assert!(matches!(dispatch, DialogDispatch::RestoreCenterListScroll));
     assert!(m.toolbar_dialog.as_ref().is_some_and(force_push::is_dialog));
+    assert_eq!(
+        m.toolbar_dialog
+            .as_ref()
+            .and_then(|d| d.data_value("rejected_url_id")),
+        Some("selected-endpoint")
+    );
     assert_eq!(m.toolbar_slide_offset, OVERLAY_ENTER_OFFSET);
     assert!(!operations.is_writing());
 }
@@ -358,6 +365,7 @@ fn push_behind_force_push_requested_opens_force_push_toolbar_dialog() {
 fn force_push_cancel_key_routes_to_native_cancel_button() {
     let mut m = OverlayManager::new();
     m.open_toolbar_dialog(force_push::dialog(crate::services::git::PushTarget {
+        rejected_url_id: None,
         local_branch: "main".into(),
         remote_branch: "main".into(),
         remote_name: "origin".into(),
@@ -387,6 +395,7 @@ fn force_push_cancel_key_routes_to_native_cancel_button() {
 fn force_push_confirm_button_starts_native_force_push() {
     let mut m = OverlayManager::new();
     m.open_toolbar_dialog(force_push::dialog(crate::services::git::PushTarget {
+        rejected_url_id: None,
         local_branch: "main".into(),
         remote_branch: "main".into(),
         remote_name: "origin".into(),
@@ -832,6 +841,7 @@ fn migrated_complex_dialogs_open_as_toolbar_dialogs() {
             vec!["origin".into()],
         )),
         push_behind::dialog(crate::services::git::PushTarget {
+            rejected_url_id: None,
             local_branch: "main".into(),
             remote_branch: "main".into(),
             remote_name: "origin".into(),

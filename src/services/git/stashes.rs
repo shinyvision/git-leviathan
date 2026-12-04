@@ -110,14 +110,12 @@ fn stash_index(reflog: &git2::Reflog, key: &str) -> Result<usize, GitError> {
 }
 
 pub(super) fn create_stash(service: &GitService, message: Option<&str>) -> Result<(), GitError> {
-    super::working_tree::protect_checkout_obstructions(service)?;
-    let repo_dir = command_dir(&service.repo)?;
     let mut args: Vec<&str> = vec!["stash", "push", "--include-untracked"];
     if let Some(message) = message.map(str::trim).filter(|m| !m.is_empty()) {
         args.push("-m");
         args.push(message);
     }
-    let output = spawn_git_command(&repo_dir, &args, "stash push")
+    let output = super::autostash::run_stash_command(service, &args, true)
         .map_err(|e| GitError::StashFailed(e.to_string()))?;
 
     if output.status.success() {

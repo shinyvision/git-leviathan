@@ -150,9 +150,13 @@ pub(super) fn load_working_tree_diff(
     let filtered = !is_staged
         && attributes
             .split(|b| *b == 0)
-            .skip(2)
-            .step_by(3)
-            .any(|value| !matches!(value, b"unspecified" | b"unset"));
+            .collect::<Vec<_>>()
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .any(|[_, name, value]| {
+                *name != b"diff" && !matches!(*value, b"unspecified" | b"unset")
+            });
     let diff = if filtered || native_index || view.has_content_replacements() {
         native_file_diff(repo, &old_path, file_path, is_staged)?
     } else {
@@ -365,6 +369,7 @@ fn diff_attributes(repo: &git2::Repository, path: &str) -> Result<Vec<u8>, GitEr
             "eol",
             "ident",
             "text",
+            "diff",
         ],
         &[path],
     )?;
@@ -401,14 +406,33 @@ fn signature_for_paths(
             right: index,
         }
     } else {
-        let index = view
-            .index_entry(old_path)
-            .map(|(id, mode)| left_key(id, mode));
+        let entry = view.index_entry(old_path);
+        let index = entry.map(|(id, mode)| left_key(id, mode));
         let workdir = repo
             .workdir()
             .map(|wd| wd.join(super::paths::native(file_path)))
             .and_then(|p| {
                 let meta = std::fs::symlink_metadata(&p).ok()?;
+                if meta.is_dir() && entry.is_some_and(|(_, mode)| mode == 0o160000) {
+                    // The submodule's HEAD and its dirty state can change
+                    // without changing the enclosing directory's timestamps.
+                    let patch = super::helpers::git_files(
+                        repo,
+                        &[
+                            "diff",
+                            "--no-ext-diff",
+                            "--no-textconv",
+                            "--submodule=short",
+                        ],
+                        &[file_path],
+                    )
+                    .ok()?;
+                    if !patch.status.success() {
+                        return None;
+                    }
+                    use sha2::{Digest, Sha256};
+                    return Some(format!("gitlink:{:x}", Sha256::digest(patch.stdout)));
+                }
                 let size = meta.len();
                 let mtime = meta
                     .modified()
@@ -1195,6 +1219,15 @@ mod tests {
             after,
             service.compute_dirty_file_signature("tracked.txt", false)
         );
+        write_file(&temp.path, ".gitattributes", "*.txt text -diff\n");
+        let binary = service
+            .load_working_tree_diff("tracked.txt", false)
+            .unwrap();
+        assert_ne!(after, binary.dirty_signature.unwrap());
+        assert!(binary
+            .lines
+            .iter()
+            .any(|l| l.content == "Binary file changed"));
     }
 
     #[test]

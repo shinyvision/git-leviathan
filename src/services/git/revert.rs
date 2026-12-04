@@ -133,12 +133,9 @@ fn restore_stash_after_failed_revert(
     if index_has_conflicts(&service.repo) {
         return;
     }
-    let _ = spawn_git_command(
-        repo_dir,
-        &["reset", "--hard", "HEAD"],
-        "reset after failed revert",
-    );
-    let _ = apply_autostash(service, repo_dir, stash);
+    if super::working_tree::discard_tracked_changes(service).is_ok() {
+        let _ = apply_autostash(service, repo_dir, stash);
+    }
 }
 
 fn abort_revert(repo_dir: &str) {
