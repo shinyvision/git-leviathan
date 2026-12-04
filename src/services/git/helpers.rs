@@ -85,52 +85,33 @@ impl HistoryReplacements {
         self.0.is_empty()
     }
 
-    pub fn commit<'a>(&self, repo: &'a Repository, mut oid: Oid) -> Result<Commit<'a>, GitError> {
+    pub fn resolve(&self, mut oid: Oid) -> Result<Oid, GitError> {
         for _ in 0..=self.0.len() {
             match self.0.get(&oid) {
                 Some(new) => oid = *new,
-                None => return find_commit_or(repo, oid),
+                None => return Ok(oid),
             }
         }
-        Err(GitError::Other("cyclic commit replacement".into()))
+        Err(GitError::Other("cyclic Git object replacement".into()))
     }
 
-    pub fn parent_tree<'a>(
-        &self,
-        repo: &'a Repository,
-        commit: &Commit,
-        index: usize,
-    ) -> Result<Option<git2::Tree<'a>>, GitError> {
-        if index >= commit.parent_count() {
-            return Ok(None);
-        }
-        let oid = commit
-            .parent_id(index)
-            .map_err(|e| wrap_git2_error("read parent id", e))?;
-        self.commit(repo, oid)?
-            .tree()
-            .map(Some)
-            .map_err(|e| wrap_git2_error("read parent tree", e))
+    pub fn commit<'a>(&self, repo: &'a Repository, oid: Oid) -> Result<Commit<'a>, GitError> {
+        find_commit_or(repo, self.resolve(oid)?)
     }
-}
 
-pub(super) fn head_tree(repo: &Repository) -> Result<Option<git2::Tree<'_>>, GitError> {
-    let head = match repo.head() {
-        Ok(head) => head,
-        Err(e) if matches!(e.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => {
-            return Ok(None)
+    pub fn replaces_file_content(&self, repo: &Repository) -> Result<bool, GitError> {
+        if self.is_empty() {
+            return Ok(false);
         }
-        Err(e) => return Err(wrap_git2_error("read HEAD", e)),
-    };
-    let id = head
-        .peel_to_commit()
-        .map_err(|e| wrap_git2_error("resolve HEAD", e))?
-        .id();
-    HistoryReplacements::load(repo)?
-        .commit(repo, id)?
-        .tree()
-        .map(Some)
-        .map_err(|e| wrap_git2_error("read HEAD tree", e))
+        let odb = repo
+            .odb()
+            .map_err(|e| wrap_git2_error("open object database", e))?;
+        Ok(self.0.values().any(|id| {
+            odb.read_header(*id).is_ok_and(|(_, kind)| {
+                matches!(kind, git2::ObjectType::Tree | git2::ObjectType::Blob)
+            })
+        }))
+    }
 }
 
 pub(super) fn is_ancestor(

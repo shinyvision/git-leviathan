@@ -4,6 +4,7 @@ mod checkout_backup;
 mod cherry_pick;
 mod conflict_resolution;
 mod diff;
+mod effective_trees;
 mod fetch;
 mod helpers;
 mod hooks;

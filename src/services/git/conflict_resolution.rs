@@ -221,13 +221,20 @@ pub(super) fn save_conflict_resolution(
     } else {
         content.as_bytes().to_owned()
     };
-    std::fs::write(&full_path, output).map_err(|e| {
-        GitError::Other(format!(
-            "failed to write resolved file '{}': {e}",
-            file_path
-        ))
-    })?;
-    working_tree::mark_conflict_resolved(service, file_path)
+    let permissions = std::fs::symlink_metadata(&full_path)
+        .map_err(|e| GitError::Other(format!("inspect '{file_path}': {e}")))?
+        .permissions();
+    working_tree::with_saved_paths(
+        workdir,
+        &[super::paths::native(file_path)],
+        |_| false,
+        || {
+            std::fs::write(&full_path, output)
+                .and_then(|_| std::fs::set_permissions(&full_path, permissions))
+                .map_err(|e| GitError::Other(format!("write resolved file '{file_path}': {e}")))?;
+            working_tree::mark_conflict_resolved(service, file_path)
+        },
+    )
 }
 
 struct IndexConflict {
@@ -408,6 +415,9 @@ mod tests {
         run(&["switch", &local]);
         std::fs::write(&path, encode("local\n")).unwrap();
         run(&["commit", "-qam", "local"]);
+        write_file(&temp.path, "stash-only", "separate draft");
+        service.create_stash(Some("untracked draft")).unwrap();
+        let stash = repo.refname_to_id("refs/stash").unwrap();
         assert!(
             !spawn_git_command(temp.path_str(), &["merge", "incoming"], "prepare conflict")
                 .unwrap()
@@ -419,6 +429,24 @@ mod tests {
             .blocks
             .iter()
             .any(|b| matches!(b, ConflictBlock::Conflict(_))));
+        let original = std::fs::read(&path).unwrap();
+        assert!(service.apply_stash(&stash.to_string()).is_err());
+        assert_eq!(repo.refname_to_id("refs/stash").unwrap(), stash);
+        assert!(!temp.path.join("stash-only").exists());
+        let index_lock = repo.path().join("index.lock");
+        std::fs::write(&index_lock, "").unwrap();
+        assert!(service
+            .save_conflict_resolution("notes.txt", "résolu\n", view.source_hash)
+            .is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(
+            service
+                .load_conflict_resolution("notes.txt")
+                .unwrap()
+                .source_hash,
+            view.source_hash
+        );
+        std::fs::remove_file(index_lock).unwrap();
         service
             .save_conflict_resolution("notes.txt", "résolu\n", view.source_hash)
             .unwrap();

@@ -2,7 +2,8 @@ use std::cell::RefCell;
 
 use crate::services::git_error::GitError;
 
-use super::helpers::{wrap_git2_error, HistoryReplacements};
+use super::effective_trees::EffectiveTrees;
+use super::helpers::wrap_git2_error;
 use super::GitService;
 
 pub const MAX_HIGHLIGHT_FILE_BYTES: usize = 5 * 1024 * 1024;
@@ -140,7 +141,8 @@ pub(super) fn load_working_tree_diff(
     file_path: &str,
     is_staged: bool,
 ) -> Result<WorkingTreeDiffResult, GitError> {
-    let repo = &service.repo;
+    let view = EffectiveTrees::new(&service.repo)?;
+    let repo = view.repo();
     let old_path = super::working_tree::dirty_diff_old_path(repo, file_path, is_staged)?;
     let path = super::paths::native(file_path);
     let native_index = super::helpers::requires_native_diff(repo);
@@ -151,7 +153,7 @@ pub(super) fn load_working_tree_diff(
             .skip(2)
             .step_by(3)
             .any(|value| !matches!(value, b"unspecified" | b"unset"));
-    let diff = if filtered || native_index {
+    let diff = if filtered || native_index || view.has_content_replacements() {
         native_file_diff(repo, &old_path, file_path, is_staged)?
     } else {
         let mut opts = git2::DiffOptions::new();
@@ -162,7 +164,7 @@ pub(super) fn load_working_tree_diff(
             opts.pathspec(super::paths::bytes(&old_path).as_ref());
         }
         let mut diff = if is_staged {
-            let head_tree = super::helpers::head_tree(repo)?;
+            let head_tree = view.head()?;
             repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut opts))
                 .map_err(|e| wrap_git2_error("create staged diff", e))?
         } else {
@@ -198,14 +200,14 @@ pub(super) fn load_working_tree_diff(
         file_path,
         || {
             if is_staged {
-                content_from_head(repo, &old_path)
+                content_from_head(&view, &old_path)
             } else {
-                content_from_index(repo, &old_path)
+                content_from_index(&view, &old_path)
             }
         },
         || {
             if is_staged {
-                content_from_index(repo, file_path)
+                content_from_index(&view, file_path)
             } else {
                 canonical.unwrap_or_else(|| content_from_workdir(repo, file_path))
             }
@@ -213,7 +215,7 @@ pub(super) fn load_working_tree_diff(
     )?;
     add_rename_header(&mut result, &old_path);
     result.dirty_signature = Some(signature_for_paths(
-        repo, &old_path, file_path, is_staged, attributes,
+        &view, &old_path, file_path, is_staged, attributes,
     ));
     Ok(result)
 }
@@ -340,8 +342,11 @@ pub(super) fn compute_dirty_signature(
 ) -> DirtyDiffSignature {
     let old_path = super::working_tree::dirty_diff_old_path(repo, file_path, is_staged)
         .unwrap_or_else(|_| file_path.to_owned());
+    let Ok(view) = EffectiveTrees::new(repo) else {
+        return DirtyDiffSignature::default();
+    };
     signature_for_paths(
-        repo,
+        &view,
         &old_path,
         file_path,
         is_staged,
@@ -372,46 +377,74 @@ fn diff_attributes(repo: &git2::Repository, path: &str) -> Result<Vec<u8>, GitEr
 }
 
 fn signature_for_paths(
-    repo: &git2::Repository,
+    view: &EffectiveTrees,
     old_path: &str,
     file_path: &str,
     is_staged: bool,
     attributes: Vec<u8>,
 ) -> DirtyDiffSignature {
+    let repo = view.repo();
     let left_key = |id: git2::Oid, mode: u32| format!("{old_path}:{mode:o}:{id}");
     if is_staged {
-        let head = super::helpers::head_tree(repo)
+        let head = view
+            .head()
             .ok()
             .flatten()
             .and_then(|t| t.get_path(&super::paths::native(old_path)).ok())
             .map(|e| left_key(e.id(), e.filemode() as u32));
-        let index =
-            super::helpers::index_entry(repo, file_path).map(|(id, mode)| format!("{mode:o}:{id}"));
+        let index = view
+            .index_entry(file_path)
+            .map(|(id, mode)| format!("{mode:o}:{id}"));
         DirtyDiffSignature {
             attributes,
             left: head,
             right: index,
         }
     } else {
-        let index =
-            super::helpers::index_entry(repo, old_path).map(|(id, mode)| left_key(id, mode));
+        let index = view
+            .index_entry(old_path)
+            .map(|(id, mode)| left_key(id, mode));
         let workdir = repo
             .workdir()
             .map(|wd| wd.join(super::paths::native(file_path)))
-            .and_then(|p| std::fs::symlink_metadata(&p).ok())
-            .map(|m| {
-                let size = m.len();
-                let mtime = m
+            .and_then(|p| {
+                let meta = std::fs::symlink_metadata(&p).ok()?;
+                let size = meta.len();
+                let mtime = meta
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_nanos())
-                    .unwrap_or(0);
+                    .unwrap_or_default();
                 #[cfg(unix)]
-                let mode = std::os::unix::fs::PermissionsExt::mode(&m.permissions());
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    Some(format!(
+                        "{size}:{mtime}:{}:{}:{}:{}:{}",
+                        meta.dev(),
+                        meta.ino(),
+                        meta.ctime(),
+                        meta.ctime_nsec(),
+                        meta.mode()
+                    ))
+                }
                 #[cfg(not(unix))]
-                let mode = m.permissions().readonly() as u32;
-                format!("{size}:{mtime}:{mode:o}")
+                {
+                    // A timestamp-preserving save can replace the bytes in place.
+                    // Hash the file on platforms without a metadata change clock.
+                    use sha2::{Digest, Sha256};
+                    let mut digest = Sha256::new();
+                    if meta.is_file() {
+                        std::io::copy(&mut std::fs::File::open(p).ok()?, &mut digest).ok()?;
+                    } else if meta.is_symlink() {
+                        digest.update(std::fs::read_link(p).ok()?.as_os_str().as_encoded_bytes());
+                    }
+                    Some(format!(
+                        "{size}:{mtime}:{}:{:x}",
+                        meta.permissions().readonly(),
+                        digest.finalize()
+                    ))
+                }
             });
         DirtyDiffSignature {
             attributes,
@@ -445,18 +478,19 @@ fn load_commit_file_diff_from_repo(
 ) -> Result<WorkingTreeDiffResult, GitError> {
     let commit_oid = git2::Oid::from_str(commit_hash)
         .map_err(|e| GitError::Other(format!("invalid commit hash: {e}")))?;
-    let replacements = HistoryReplacements::load(repo)?;
-    let commit = replacements.commit(repo, commit_oid)?;
+    let view = EffectiveTrees::new(repo)?;
+    let repo = view.repo();
+    let commit = view.replacements.commit(repo, commit_oid)?;
 
-    let tree = commit.tree().ok();
-    let parent_tree = replacements.parent_tree(repo, &commit, 0)?;
+    let tree = Some(view.tree(commit.tree_id())?);
+    let parent_tree = view.parent_tree(&commit, 0)?;
 
     if tree
         .as_ref()
         .is_none_or(|t| t.get_path(&super::paths::native(file_path)).is_err())
     {
         if let Some(untracked) =
-            stash_untracked_tree_for_path(repo, &replacements, commit_oid, &commit, file_path)
+            stash_untracked_tree_for_path(&view, commit_oid, &commit, file_path)
         {
             return history_file_diff_from_path(
                 repo,
@@ -511,16 +545,15 @@ fn history_file_diff_from_path(
 }
 
 fn stash_untracked_tree_for_path<'repo>(
-    repo: &'repo git2::Repository,
-    replacements: &HistoryReplacements,
+    view: &'repo EffectiveTrees,
     oid: git2::Oid,
-    commit: &git2::Commit<'repo>,
+    commit: &git2::Commit,
     file_path: &str,
 ) -> Option<git2::Tree<'repo>> {
-    if !super::diff::is_current_stash_commit(repo, oid) {
+    if !super::diff::is_current_stash_commit(view.repo(), oid) {
         return None;
     }
-    let tree = replacements.parent_tree(repo, commit, 2).ok()??;
+    let tree = view.parent_tree(commit, 2).ok()??;
     tree.get_path(&super::paths::native(file_path)).ok()?;
     Some(tree)
 }
@@ -766,17 +799,17 @@ fn large_workdir_content(path: &std::path::Path, size: usize) -> FileContent {
     })
 }
 
-fn content_from_head(repo: &git2::Repository, file_path: &str) -> FileContent {
-    let head_tree = super::helpers::head_tree(repo).ok().flatten();
+fn content_from_head(view: &EffectiveTrees, file_path: &str) -> FileContent {
+    let head_tree = view.head().ok().flatten();
 
-    content_from_tree(repo, head_tree.as_ref(), file_path)
+    content_from_tree(view.repo(), head_tree.as_ref(), file_path)
 }
 
-fn content_from_index(repo: &git2::Repository, file_path: &str) -> FileContent {
-    let Some((oid, _)) = super::helpers::index_entry(repo, file_path) else {
+fn content_from_index(view: &EffectiveTrees, file_path: &str) -> FileContent {
+    let Some((oid, _)) = view.index_entry(file_path) else {
         return FileContent::missing();
     };
-    let Ok(blob) = repo.find_blob(oid) else {
+    let Ok(blob) = view.repo().find_blob(oid) else {
         return FileContent::missing();
     };
     content_from_blob(&blob)
@@ -1460,8 +1493,14 @@ mod tests {
         let service = GitService::open(temp_repo.path_str()).expect("open service");
         let before = compute_dirty_signature(&service.repo, "tracked.txt", false);
 
+        let file = std::fs::File::options()
+            .write(true)
+            .open(temp_repo.path.join("tracked.txt"))
+            .unwrap();
+        let timestamp = file.metadata().unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(10));
-        write_file(&temp_repo.path, "tracked.txt", "one\ntwo\nthree\n");
+        write_file(&temp_repo.path, "tracked.txt", "one\nTWO\n");
+        file.set_modified(timestamp).unwrap();
 
         let after = compute_dirty_signature(&service.repo, "tracked.txt", false);
         assert_ne!(before, after);

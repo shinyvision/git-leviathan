@@ -21,7 +21,8 @@ use crate::services::media::{
     MAX_VIDEO_FILE_BYTES,
 };
 
-use super::helpers::{wrap_git2_error, HistoryReplacements};
+use super::effective_trees::EffectiveTrees;
+use super::helpers::wrap_git2_error;
 use super::GitService;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,17 +76,18 @@ pub(super) fn load_dirty_media_sources(
     is_staged: bool,
     kind: MediaKind,
 ) -> Result<MediaDiffSources, GitError> {
-    let repo = &service.repo;
+    let view = EffectiveTrees::new(&service.repo)?;
+    let repo = view.repo();
     let limit = size_limit(kind);
     let old_path = super::working_tree::dirty_diff_old_path(repo, file_path, is_staged)?;
     let (old, new) = if is_staged {
         (
-            source_from_head(repo, &old_path, limit),
-            source_from_index(repo, file_path, limit),
+            source_from_head(&view, &old_path, limit),
+            source_from_index(&view, file_path, limit),
         )
     } else {
         (
-            source_from_index(repo, &old_path, limit),
+            source_from_index(&view, &old_path, limit),
             source_from_workdir(repo, file_path, limit),
         )
     };
@@ -105,10 +107,11 @@ pub(super) fn load_commit_media_sources(
     let limit = size_limit(kind);
     let oid = git2::Oid::from_str(commit_hash)
         .map_err(|e| GitError::Other(format!("invalid commit hash: {e}")))?;
-    let replacements = HistoryReplacements::load(repo)?;
-    let commit = replacements.commit(repo, oid)?;
-    let tree = commit.tree().ok();
-    let parent_tree = replacements.parent_tree(repo, &commit, 0)?;
+    let view = EffectiveTrees::new(repo)?;
+    let repo = view.repo();
+    let commit = view.replacements.commit(repo, oid)?;
+    let tree = Some(view.tree(commit.tree_id())?);
+    let parent_tree = view.parent_tree(&commit, 0)?;
 
     let mut new = source_from_tree(repo, tree.as_ref(), file_path, limit);
     let old_path =
@@ -117,7 +120,7 @@ pub(super) fn load_commit_media_sources(
 
     // Stash commits keep untracked files in a third parent.
     if new.is_missing() && super::diff::is_current_stash_commit(repo, oid) {
-        if let Some(untracked) = replacements.parent_tree(repo, &commit, 2)? {
+        if let Some(untracked) = view.parent_tree(&commit, 2)? {
             new = source_from_tree(repo, Some(&untracked), file_path, limit);
         }
     }
@@ -143,21 +146,24 @@ pub(super) fn load_merged_media_sources(
         return load_commit_media_sources(&repo, hash, file_path, kind);
     }
     let limit = size_limit(kind);
-    let replacements = HistoryReplacements::load(&repo)?;
-    let newest = replacements.commit(&repo, parse_oid(&hashes[0])?)?;
-    let oldest = replacements.commit(&repo, parse_oid(hashes.last().expect("non-empty"))?)?;
-    let newest_tree = newest.tree().ok();
-    let oldest_parent_tree = replacements.parent_tree(&repo, &oldest, 0)?;
+    let view = EffectiveTrees::new(&repo)?;
+    let repo = view.repo();
+    let newest = view.replacements.commit(repo, parse_oid(&hashes[0])?)?;
+    let oldest = view
+        .replacements
+        .commit(repo, parse_oid(hashes.last().expect("non-empty"))?)?;
+    let newest_tree = Some(view.tree(newest.tree_id())?);
+    let oldest_parent_tree = view.parent_tree(&oldest, 0)?;
     let old_path = super::diff::history_old_path(
-        &repo,
+        repo,
         oldest_parent_tree.as_ref(),
         newest_tree.as_ref(),
         file_path,
     )?;
     Ok(MediaDiffSources {
         file_path: file_path.to_string(),
-        old: source_from_tree(&repo, oldest_parent_tree.as_ref(), &old_path, limit),
-        new: source_from_tree(&repo, newest_tree.as_ref(), file_path, limit),
+        old: source_from_tree(repo, oldest_parent_tree.as_ref(), &old_path, limit),
+        new: source_from_tree(repo, newest_tree.as_ref(), file_path, limit),
     })
 }
 
@@ -165,16 +171,16 @@ fn parse_oid(hash: &str) -> Result<git2::Oid, GitError> {
     git2::Oid::from_str(hash).map_err(|e| GitError::Other(format!("invalid commit hash: {e}")))
 }
 
-fn source_from_head(repo: &Repository, file_path: &str, limit: u64) -> MediaSource {
-    let head_tree = super::helpers::head_tree(repo).ok().flatten();
-    source_from_tree(repo, head_tree.as_ref(), file_path, limit)
+fn source_from_head(view: &EffectiveTrees, file_path: &str, limit: u64) -> MediaSource {
+    let head_tree = view.head().ok().flatten();
+    source_from_tree(view.repo(), head_tree.as_ref(), file_path, limit)
 }
 
-fn source_from_index(repo: &Repository, file_path: &str, limit: u64) -> MediaSource {
-    let Some((oid, _)) = super::helpers::index_entry(repo, file_path) else {
+fn source_from_index(view: &EffectiveTrees, file_path: &str, limit: u64) -> MediaSource {
+    let Some((oid, _)) = view.index_entry(file_path) else {
         return MediaSource::Missing;
     };
-    source_from_oid(repo, oid, limit)
+    source_from_oid(view.repo(), oid, limit)
 }
 
 fn source_from_tree(

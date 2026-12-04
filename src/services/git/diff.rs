@@ -4,7 +4,8 @@ use crate::core::{ChangeKind, ChangedFile};
 use crate::services::git_error::GitError;
 use crate::services::WorkingTreeDiffResult;
 
-use super::helpers::{wrap_git2_error, HistoryReplacements};
+use super::effective_trees::EffectiveTrees;
+use super::helpers::wrap_git2_error;
 use super::{CommitDiffResult, MergedCommitDiffResult};
 
 pub(super) fn load_merged_commit_file_diff(
@@ -26,16 +27,17 @@ pub(super) fn load_merged_commit_file_diff(
     // hashes[0] = newest commit, hashes[last] = oldest commit
     // Diff: oldest commit's parent tree → newest commit's tree for the specified file
     let newest_oid = parse_oid(&hashes[0])?;
-    let replacements = HistoryReplacements::load(&repo)?;
-    let newest_commit = replacements.commit(&repo, newest_oid)?;
-    let newest_tree = newest_commit.tree().ok();
+    let view = EffectiveTrees::new(&repo)?;
+    let repo = view.repo();
+    let newest_commit = view.replacements.commit(repo, newest_oid)?;
+    let newest_tree = Some(view.tree(newest_commit.tree_id())?);
 
     let oldest_oid = parse_oid(hashes.last().unwrap())?;
-    let oldest_commit = replacements.commit(&repo, oldest_oid)?;
-    let oldest_parent_tree = replacements.parent_tree(&repo, &oldest_commit, 0)?;
+    let oldest_commit = view.replacements.commit(repo, oldest_oid)?;
+    let oldest_parent_tree = view.parent_tree(&oldest_commit, 0)?;
 
     super::working_tree_diff::history_file_diff(
-        &repo,
+        repo,
         oldest_parent_tree.as_ref(),
         newest_tree.as_ref(),
         file_path,
@@ -98,17 +100,18 @@ pub(super) fn load_merged_commit_diff(
     // the correct final status per path (e.g. add-then-delete collapses to nothing,
     // modify-then-delete shows as Deleted) and omits no-op paths automatically.
     let newest_oid = parse_oid(newest_hash)?;
-    let replacements = HistoryReplacements::load(&repo)?;
-    let newest_commit = replacements.commit(&repo, newest_oid)?;
-    let newest_tree = newest_commit.tree().ok();
+    let view = EffectiveTrees::new(&repo)?;
+    let repo = view.repo();
+    let newest_commit = view.replacements.commit(repo, newest_oid)?;
+    let newest_tree = Some(view.tree(newest_commit.tree_id())?);
 
     let oldest_oid = parse_oid(oldest_hash)?;
-    let oldest_commit = replacements.commit(&repo, oldest_oid)?;
-    let oldest_parent_tree = replacements.parent_tree(&repo, &oldest_commit, 0)?;
+    let oldest_commit = view.replacements.commit(repo, oldest_oid)?;
+    let oldest_parent_tree = view.parent_tree(&oldest_commit, 0)?;
 
     let mut stats = DiffStats::default();
     stats.add_diff(&tree_changes(
-        &repo,
+        repo,
         oldest_parent_tree.as_ref(),
         newest_tree.as_ref(),
     )?);
@@ -134,10 +137,10 @@ pub(super) fn load_commit_diff(
         .field("hash", hash);
     let repo = Repository::open(repo_path).map_err(|e| wrap_git2_error("open repo", e))?;
     let oid = parse_oid(hash)?;
-    let replacements = HistoryReplacements::load(&repo)?;
-    let commit = replacements.commit(&repo, oid)?;
-    let (modified_count, added_count, deleted_count, files) =
-        diff_stats(&repo, &replacements, oid, &commit)?;
+    let view = EffectiveTrees::new(&repo)?;
+    let repo = view.repo();
+    let commit = view.replacements.commit(repo, oid)?;
+    let (modified_count, added_count, deleted_count, files) = diff_stats(&view, oid, &commit)?;
     span.finish_with("files", files.len());
     Ok(CommitDiffResult {
         commit_idx,
@@ -150,20 +153,18 @@ pub(super) fn load_commit_diff(
 }
 
 fn diff_stats(
-    repo: &Repository,
-    replacements: &HistoryReplacements,
+    view: &EffectiveTrees,
     oid: git2::Oid,
     commit: &git2::Commit,
 ) -> Result<(u32, u32, u32, Vec<ChangedFile>), GitError> {
-    let tree = commit
-        .tree()
-        .map_err(|e| wrap_git2_error("read commit tree", e))?;
-    let parent_tree = replacements.parent_tree(repo, commit, 0)?;
+    let repo = view.repo();
+    let tree = view.tree(commit.tree_id())?;
+    let parent_tree = view.parent_tree(commit, 0)?;
     let mut stats = DiffStats::default();
     stats.add_diff(&tree_changes(repo, parent_tree.as_ref(), Some(&tree))?);
 
     if is_current_stash_commit(repo, oid) {
-        if let Some(untracked_tree) = replacements.parent_tree(repo, commit, 2)? {
+        if let Some(untracked_tree) = view.parent_tree(commit, 2)? {
             if let Ok(untracked_diff) = repo.diff_tree_to_tree(None, Some(&untracked_tree), None) {
                 let present: std::collections::HashSet<_> =
                     stats.files.iter().map(|f| f.path.clone()).collect();
@@ -309,6 +310,56 @@ mod tests {
         let diff = load_commit_diff(temp.path_str(), 0, &change).unwrap();
         assert_eq!(kind_for(&diff.files, "old"), Some(ChangeKind::Deleted));
         assert_eq!(kind_for(&diff.files, "new"), Some(ChangeKind::Added));
+    }
+
+    #[test]
+    fn nested_tree_and_blob_replacements_match_git_for_history_and_reset() {
+        use super::super::{media_diff::load_commit_media_sources, process::spawn_git_command};
+        use crate::services::media::MediaKind;
+        let (temp, repo) = init_test_repo("replaced_tree_and_blob");
+        write_file(&temp.path, "nested/original", "original");
+        let commit = commit_all(&repo, "add subtree");
+        let git = |args: &[&str]| {
+            let out = spawn_git_command(temp.path_str(), args, "fixture").unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+        };
+        let original_tree = git(&["rev-parse", "HEAD:nested"]);
+        let logical_blob = repo.blob(b"logical blob").unwrap();
+        let physical_blob = repo.blob(b"replacement contents").unwrap();
+        let mut builder = repo.treebuilder(None).unwrap();
+        builder.insert("added", logical_blob, 0o100644).unwrap();
+        let replaced_tree = builder.write().unwrap();
+        git(&["replace", &original_tree, &replaced_tree.to_string()]);
+        git(&[
+            "replace",
+            &logical_blob.to_string(),
+            &physical_blob.to_string(),
+        ]);
+        git(&["reset", "--hard", "HEAD"]);
+        let file = "nested/added";
+        let expected = git(&["show", "HEAD:nested/added"]);
+        let before = git(&["count-objects", "-v"]);
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let hash = commit.to_string();
+        let diff = load_commit_diff(temp.path_str(), 0, &hash).unwrap();
+        assert_eq!(kind_for(&diff.files, file), Some(ChangeKind::Added));
+        let patch = service.load_commit_file_diff(&hash, file).unwrap();
+        assert_eq!(patch.new_file_content.as_deref(), Some(expected.as_str()));
+        let media = load_commit_media_sources(&repo, &hash, file, MediaKind::Image).unwrap();
+        assert_eq!(&*media.new.read_bytes().unwrap(), expected.as_bytes());
+        assert_eq!(git(&["count-objects", "-v"]), before);
+        write_file(&temp.path, file, "edited");
+        service.discard_file(file).unwrap();
+        assert_eq!(fs::read_to_string(temp.path.join(file)).unwrap(), expected);
+        assert_eq!(
+            git(&["rev-parse", ":nested/added"]),
+            logical_blob.to_string()
+        );
     }
 
     #[test]

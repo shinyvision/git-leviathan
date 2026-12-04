@@ -133,6 +133,11 @@ pub(super) fn create_stash(service: &GitService, message: Option<&str>) -> Resul
 }
 
 pub(super) fn apply_stash(service: &GitService, key: &str) -> Result<StashApplyStatus, GitError> {
+    if index_has_conflicts(&service.repo) {
+        return Err(GitError::StashFailed(
+            "resolve existing conflicts before applying a stash".into(),
+        ));
+    }
     let reflog = service
         .repo
         .reflog(STASH_REF)

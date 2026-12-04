@@ -504,7 +504,9 @@ pub(super) fn discard_files(service: &GitService, selected: &[String]) -> Result
             }
         }
     }
-    let head_tree = super::helpers::head_tree(&service.repo)?;
+    let view = super::effective_trees::EffectiveTrees::new(&service.repo)?;
+    let logical_tree = view.head_tree_id()?;
+    let head_tree = logical_tree.map(|id| view.tree(id)).transpose()?;
     if let Some(workdir) = service.repo.workdir() {
         for name in &paths {
             let path = super::paths::native(name);
@@ -545,8 +547,8 @@ pub(super) fn discard_files(service: &GitService, selected: &[String]) -> Result
         .repo
         .workdir()
         .ok_or_else(|| GitError::Other("repository has no working tree".into()))?;
-    let tree_id = match head_tree.as_ref() {
-        Some(tree) => tree.id(),
+    let tree_id = match logical_tree {
+        Some(id) => id,
         None => service
             .repo
             .treebuilder(None)
@@ -742,7 +744,8 @@ fn protect_ignored_files(
 /// A hard reset or stash can remove an obstructing directory before Git
 /// clean gets a chance to protect its ignored files and nested repositories.
 pub(super) fn protect_checkout_obstructions(service: &GitService) -> Result<(), GitError> {
-    let tree = super::helpers::head_tree(&service.repo)?;
+    let view = super::effective_trees::EffectiveTrees::new(&service.repo)?;
+    let tree = view.head()?;
     let dir = command_dir(&service.repo)?;
     if let Some(tree) = tree.as_ref() {
         protect_ignored_files(&dir, tree, true)?;
@@ -804,7 +807,8 @@ pub(super) fn discard_all_dirty_changes(service: &mut GitService) -> Result<(), 
     let repo_dir = command_dir(&service.repo)?;
     protect_checkout_obstructions(service)?;
     let workdir = Path::new(&repo_dir);
-    let tree = super::helpers::head_tree(&service.repo)?;
+    let view = super::effective_trees::EffectiveTrees::new(&service.repo)?;
+    let tree = view.head()?;
     let mut paths: Vec<_> = native_status(&service.repo, false)?
         .into_iter()
         .map(|r| super::paths::native(r.path.trim_end_matches('/')))
@@ -878,7 +882,7 @@ pub(super) fn discard_all_dirty_changes(service: &mut GitService) -> Result<(), 
     Ok(())
 }
 
-pub(super) fn mark_conflict_resolved(service: &mut GitService, path: &str) -> Result<(), GitError> {
+pub(super) fn mark_conflict_resolved(service: &GitService, path: &str) -> Result<(), GitError> {
     stage_resolutions(service, &[path.to_owned()])
 }
 
@@ -939,7 +943,8 @@ pub(super) fn dirty_diff_old_path(
     staged: bool,
 ) -> Result<String, GitError> {
     let source_exists = if staged {
-        super::helpers::head_tree(repo)?
+        super::effective_trees::EffectiveTrees::new(repo)?
+            .head()?
             .is_some_and(|tree| tree.get_path(&super::paths::native(path)).is_ok())
     } else {
         super::helpers::index_entry(repo, path).is_some()
