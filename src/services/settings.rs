@@ -18,6 +18,10 @@ pub struct PersistedPluginTab {
     pub title: String,
     pub bound_repo_path: Option<String>,
     pub state: Option<serde_json::Value>,
+    /// Number of repository tabs before this plugin in the global tab order.
+    /// Older sessions appended all plugin tabs after the repositories.
+    #[serde(default)]
+    pub repositories_before: Option<usize>,
     /// Workspace the tab belongs to. Absent in tabs saved before workspaces
     /// existed, which therefore restore into the default workspace.
     #[serde(default)]
@@ -421,6 +425,7 @@ mod tests {
             bound_repo_path: Some("/repo".into()),
             state: Some(serde_json::json!({ "n": 2 })),
             workspace_id: 3,
+            repositories_before: Some(1),
         }];
         service.save_plugin_tabs(&tabs).unwrap();
         assert_eq!(service.load_plugin_tabs().unwrap(), tabs);

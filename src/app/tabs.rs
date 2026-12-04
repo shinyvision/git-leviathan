@@ -66,11 +66,8 @@ pub struct TabManager {
     plugin_screens: HashMap<TabId, PluginScreen>,
     active_tab_id: TabId,
     next_tab_id: TabId,
-    /// Tracks whether the currently active tab has already been written to the
-    /// SQLite `most_recent_repo` slot. Reset whenever the active tab changes
-    /// so the next fetch for that tab persists it; kept true otherwise to
-    /// avoid redundant DB writes on every fetch tick.
-    active_tab_persisted_as_recent: bool,
+    /// Avoid repeating selection writes for unrelated structural changes.
+    active_tab_persisted: bool,
     /// Monotonic counter bumped on any structural tab change (open, close,
     /// select, reorder). Lets `App` skip rebuilding the tab snapshot and the
     /// persisted-tab list on messages that left the tab set untouched.
@@ -105,7 +102,7 @@ impl TabManager {
             plugin_screens: HashMap::new(),
             active_tab_id: NO_TAB,
             next_tab_id: TabId(0),
-            active_tab_persisted_as_recent: false,
+            active_tab_persisted: false,
             revision: 0,
             presenter,
             settings: None,
@@ -289,20 +286,20 @@ impl TabManager {
         }
 
         // The workspace's remembered tab is at least as fresh as the global
-        // most-recent repo (both are written together on fetch); the latter
+        // most-recent repo (both are written on selection); the latter
         // still covers settings saved before workspaces existed.
         if let Some(id) = self.remembered_path_tab(self.active_workspace) {
             self.active_tab_id = id;
-            self.active_tab_persisted_as_recent = false;
+            self.active_tab_persisted = false;
         } else if let Some(id) = most_recent_tab_id {
             self.active_tab_id = id;
-            self.active_tab_persisted_as_recent = true;
+            self.active_tab_persisted = true;
         } else if let Some(id) = self.remembered_tab_for(self.active_workspace) {
             self.active_tab_id = id;
-            self.active_tab_persisted_as_recent = false;
+            self.active_tab_persisted = false;
         } else {
             self.active_tab_id = NO_TAB;
-            self.active_tab_persisted_as_recent = false;
+            self.active_tab_persisted = false;
         }
         initial_tasks
     }
@@ -382,7 +379,7 @@ impl TabManager {
 
         let (tab_id, task) = self.push_new_tab(repo_path, workspace);
         self.active_tab_id = tab_id;
-        self.active_tab_persisted_as_recent = false;
+        self.active_tab_persisted = false;
         // `add_repo` files the repo first; store the in-memory order (new tab
         // last) so it reopens where it is shown.
         self.persist_tab_order();
@@ -425,6 +422,28 @@ impl TabManager {
         tab_id
     }
 
+    /// Rebuild the mixed order after loading repositories. Plugin tabs are
+    /// restored in their saved order, so missing plugins never shift peers.
+    pub fn restore_plugin_position(&mut self, tab_id: TabId, repositories_before: usize) {
+        let Some(current) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let Some((before, _)) = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.repo_path().is_some())
+            .nth(repositories_before)
+        else {
+            return;
+        };
+        if current > before {
+            let entry = self.tabs.remove(current);
+            self.tabs.insert(before, entry);
+            self.bump_revision();
+        }
+    }
+
     /// Remove a tab on user-initiated close. Writes the removal to settings
     /// so it doesn't re-open on next launch.
     pub fn close_tab(&mut self, tab_id: TabId) -> Task<Message> {
@@ -458,7 +477,7 @@ impl TabManager {
         self.workspace_active_tab.retain(|_, t| *t != tab_id);
         self.bump_revision();
         if self.active_tab_id == tab_id {
-            self.active_tab_persisted_as_recent = false;
+            self.active_tab_persisted = false;
             match neighbor {
                 Some(new_active) => {
                     self.active_tab_id = new_active;
@@ -514,7 +533,7 @@ impl TabManager {
             screen.set_focused(false);
         }
         self.active_tab_id = NO_TAB;
-        self.active_tab_persisted_as_recent = false;
+        self.active_tab_persisted = false;
         self.bump_revision();
     }
 
@@ -617,7 +636,7 @@ impl TabManager {
             prev.set_focused(false);
         }
         self.active_tab_id = new_tab_id;
-        self.active_tab_persisted_as_recent = false;
+        self.active_tab_persisted = false;
         self.bump_revision();
         if let Some(screen) = self.screens.get_mut(&new_tab_id) {
             // Clear stale modifier state — the newly-active screen only
@@ -640,27 +659,23 @@ impl TabManager {
         }
     }
 
-    /// Called once per tab-activation after a fetch kicks off for that tab.
-    /// Records the tab's path as "most recent" so the next app launch restores
-    /// it as active. Idempotent across a single tab's active session.
-    pub fn persist_most_recent_if_needed(&mut self, tab_id: TabId) {
-        if tab_id != self.active_tab_id || self.active_tab_persisted_as_recent {
+    /// Remember the visible selection once, after startup restoration or a
+    /// tab change. Plugin selections are independent of repository fetches.
+    pub fn persist_active_tab_if_needed(&mut self) {
+        if self.active_tab_persisted || self.active_entry().is_none() {
             return;
         }
-        if let Some(repo_path) = self
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .and_then(|t| t.repo_path().map(ToOwned::to_owned))
+        if let Some(path) = self
+            .active_entry()
+            .and_then(|t| t.repo_path())
+            .map(str::to_owned)
         {
             if let Some(settings) = self.settings() {
-                let _ = settings.set_most_recent_repo(&repo_path);
+                let _ = settings.set_most_recent_repo(&path);
             }
-            self.remembered_paths
-                .insert(self.active_workspace.raw(), repo_path);
-            self.persist_remembered_paths();
-            self.active_tab_persisted_as_recent = true;
         }
+        self.remember_active_tab();
+        self.active_tab_persisted = true;
     }
 
     // ── Workspaces ──────────────────────────────────────────────────────
@@ -746,7 +761,7 @@ impl TabManager {
         match self.remembered_tab_for(self.active_workspace) {
             Some(tab_id) => {
                 self.active_tab_id = tab_id;
-                self.active_tab_persisted_as_recent = false;
+                self.active_tab_persisted = false;
                 self.wake_tab(tab_id)
             }
             None => Task::none(),
@@ -1194,6 +1209,27 @@ mod tests {
         assert!(m.update_workspace(a, "Alpha".into(), "code".into()));
         assert_eq!(m.workspaces().name(a), "Alpha");
         assert!(!m.update_workspace(WorkspaceId::DEFAULT, "X".into(), "code".into()));
+    }
+
+    #[test]
+    fn restored_plugins_share_their_saved_place_between_repositories() {
+        let mut manager = make();
+        push_tab(&mut manager, 1, "/first");
+        push_tab(&mut manager, 2, "/second");
+        for (id, name) in [(3, "one"), (4, "two"), (5, "last")] {
+            let key = plugin_tab_key("example", name);
+            manager.tabs.push(TabEntry {
+                id: TabId(id),
+                name: name.into(),
+                kind: TabKind::Plugin { key },
+                workspace: WorkspaceId::DEFAULT,
+            });
+            manager.restore_plugin_position(TabId(id), if id == 5 { 2 } else { 1 });
+        }
+        assert_eq!(visible(&manager), vec![1, 3, 4, 2, 5]);
+        let _ = manager.select(TabId(4));
+        manager.persist_active_tab_if_needed();
+        assert_eq!(manager.remembered_startup_tab(), Some(TabId(4)));
     }
 
     #[test]

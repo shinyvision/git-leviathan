@@ -16,7 +16,7 @@ mod workspaces;
 use iced::{Element, Subscription, Task};
 use std::sync::Arc;
 
-use crate::core::WorkspaceId;
+use crate::core::{TabId, WorkspaceId};
 use std::time::{Duration, Instant};
 
 use crate::{
@@ -232,12 +232,16 @@ impl App {
                     state,
                 );
             }
-            self.open_plugin_screen_tab(
+            if let Some(id) = self.open_plugin_screen_tab(
                 tab.plugin_id,
                 tab.screen_id,
                 tab.bound_repo_path,
                 Some(WorkspaceId(tab.workspace_id)),
-            );
+            ) {
+                if let Some(count) = tab.repositories_before {
+                    self.tabs.restore_plugin_position(id, count);
+                }
+            }
         }
     }
 
@@ -249,7 +253,9 @@ impl App {
                 PluginNavigationEffect::OpenScreen {
                     plugin_id,
                     screen_id,
-                } => self.open_plugin_screen_tab(plugin_id, screen_id, None, None),
+                } => {
+                    self.open_plugin_screen_tab(plugin_id, screen_id, None, None);
+                }
             }
         }
         Task::none()
@@ -276,10 +282,8 @@ impl App {
         screen_id: String,
         restored_bound_repo_path: Option<String>,
         restored_workspace: Option<WorkspaceId>,
-    ) {
-        let Some(summary) = self.plugin_host.screen_summary(&plugin_id, &screen_id) else {
-            return;
-        };
+    ) -> Option<TabId> {
+        let summary = self.plugin_host.screen_summary(&plugin_id, &screen_id)?;
         let bound_repo_path = restored_bound_repo_path.or_else(|| {
             if summary.bind_repository {
                 self.tabs
@@ -290,15 +294,22 @@ impl App {
             }
         });
         self.plugin_host.open_screen(plugin_id, screen_id);
-        self.tabs
-            .open_plugin_screen(summary, bound_repo_path, restored_workspace);
+        Some(
+            self.tabs
+                .open_plugin_screen(summary, bound_repo_path, restored_workspace),
+        )
     }
 
     fn collect_plugin_tabs(&self) -> Vec<PersistedPluginTab> {
+        let mut repositories_before = 0;
         self.tabs
             .tabs()
             .iter()
             .filter_map(|entry| {
+                if entry.repo_path().is_some() {
+                    repositories_before += 1;
+                    return None;
+                }
                 let screen = self.tabs.plugin_screen(entry.id)?;
                 Some(PersistedPluginTab {
                     plugin_id: screen.plugin_id().to_string(),
@@ -309,6 +320,7 @@ impl App {
                         .plugin_host
                         .serialize_screen_state(screen.plugin_id(), screen.screen_id()),
                     workspace_id: entry.workspace.raw(),
+                    repositories_before: Some(repositories_before),
                 })
             })
             .collect()
@@ -658,12 +670,13 @@ impl App {
             return;
         }
         self.tab_changes_revision = Some(revision);
+        self.tabs.persist_active_tab_if_needed();
+        self.plugin_tabs_dirty = true;
 
         let current = self.snapshot_tabs();
         let Some(change) = self.plugin_host.sync_tab_registry(&current) else {
             return;
         };
-        self.plugin_tabs_dirty = true;
         if let Some(entry) = change.added_entry.as_ref() {
             self.plugin_host
                 .fire_event_typed("TabAdded", Self::tab_payload(entry));

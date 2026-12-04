@@ -53,7 +53,6 @@ impl App {
         let task = self
             .fetch
             .start(tab_id, operation_id, screen.fetch_task(operation_id));
-        self.tabs.persist_most_recent_if_needed(tab_id);
         self.plugin_host
             .fire_event_typed("FetchStarted", Self::fetch_all_remotes_payload());
         task

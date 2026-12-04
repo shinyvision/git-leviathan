@@ -63,31 +63,25 @@ pub struct RepositoryScreen {
     pub(in crate::screens::repository) merged_diff: MergedDiffCache,
 }
 
-/// Reads persisted sidebar section expanded/collapsed state for `repo_path`
-/// from the sqlite settings store. Falls back to `SidebarPanel::default_expanded`
-/// when no rows exist yet, or when the settings layer fails to open.
+/// Each persisted row overrides just one section of the default layout.
 fn load_sidebar_expanded(
     repo_path: &std::path::Path,
 ) -> std::collections::HashSet<SidebarSectionKind> {
-    let key = repo_path.to_string_lossy();
-    let settings = match SettingsService::new() {
-        Ok(s) => s,
-        Err(_) => return panels::sidebar::SidebarPanel::default_expanded(),
-    };
-    match settings.load_sidebar_sections(&key) {
-        Ok(Some(rows)) => {
-            let mut set = std::collections::HashSet::new();
-            for (kind_key, expanded) in rows {
-                if expanded {
-                    if let Some(kind) = SidebarSectionKind::from_db_key(&kind_key) {
-                        set.insert(kind);
-                    }
+    let mut expanded = panels::sidebar::SidebarPanel::default_expanded();
+    if let Ok(Some(overrides)) = SettingsService::new()
+        .and_then(|settings| settings.load_sidebar_sections(&repo_path.to_string_lossy()))
+    {
+        for (key, open) in overrides {
+            if let Some(kind) = SidebarSectionKind::from_db_key(&key) {
+                if open {
+                    expanded.insert(kind);
+                } else {
+                    expanded.remove(&kind);
                 }
             }
-            set
         }
-        _ => panels::sidebar::SidebarPanel::default_expanded(),
     }
+    expanded
 }
 
 impl RepositoryScreen {
