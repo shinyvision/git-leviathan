@@ -1,4 +1,4 @@
-use git2::{build::CheckoutBuilder, BranchType, StatusOptions};
+use git2::{BranchType, Oid};
 
 use super::autostash::{maybe_stash_workdir, restore_stash};
 use super::helpers::{
@@ -6,7 +6,7 @@ use super::helpers::{
     wrap_git2_error,
 };
 use super::hooks::{self, PostHook};
-use super::process::spawn_git_command_with_timeout;
+use super::process::{spawn_git_command, spawn_git_command_with_timeout};
 use super::GitService;
 use crate::services::git_error::GitError;
 
@@ -26,7 +26,10 @@ pub(super) fn checkout_remote_branch(
 
     let (remote_ref, remote_oid) = resolve_remote_branch_input(service, branch_name)?
         .ok_or_else(|| GitError::RemoteBranchNotFound(branch_name.to_string()))?;
-    let remote_branch_name = remote_branch_short_name(&remote_ref)?.to_string();
+    let remote_branch_name =
+        super::refs::split_tracking_ref(&remote_ref, service.repo.remotes().ok().as_ref())
+            .map(|(_, branch)| branch.to_owned())
+            .ok_or_else(|| GitError::RemoteBranchNotFound(remote_ref.clone()))?;
 
     // If a local branch is already tracking this remote ref (possibly under a
     // different name, e.g. after a remote rename), treat the checkout as if
@@ -275,27 +278,20 @@ pub(super) fn checkout_branch(service: &mut GitService, branch_name: &str) -> Re
     }
 
     ensure_checkout_available(service, branch_name)?;
-    let previous_head_ref = current_head_ref(service);
-    let previous = hooks::head_commit(&service.repo);
     ensure_local_checkout_branch(service, branch_name)?;
-
-    let created_stash = if previous_branch.is_some() {
-        maybe_stash_workdir(service, "before checkout")?
-    } else {
+    let target = service
+        .repo
+        .refname_to_id(&format!("refs/heads/{branch_name}"))
+        .map_err(|e| wrap_git2_error("read checkout target", e))?;
+    let previous = hooks::head_commit(&service.repo);
+    let stash = if previous.is_zero() {
         None
+    } else {
+        maybe_stash_workdir(service, "before checkout")?
     };
-
-    if let Err(err) = checkout_local_branch(service, branch_name, created_stash.is_some()) {
-        rollback_checkout(service, previous_head_ref.as_deref(), created_stash);
-        return Err(err);
-    }
-
-    restore_stash(
-        service,
-        created_stash,
-        &format!("checkout to {branch_name}"),
-    );
-
+    let result = checkout_tip(service, branch_name, target, target, "checkout");
+    restore_stash(service, stash, &format!("checkout to {branch_name}"));
+    result?;
     run_post_checkout(service, previous);
     Ok(())
 }
@@ -324,21 +320,20 @@ pub(super) fn current_branch_name(service: &GitService) -> Option<String> {
 }
 
 pub(super) fn workdir_has_changes(service: &GitService) -> Result<bool, GitError> {
-    let mut options = StatusOptions::new();
-    options.include_untracked(true).recurse_untracked_dirs(true);
-
-    let statuses = service
-        .repo
-        .statuses(Some(&mut options))
-        .map_err(|e| wrap_git2_error("inspect worktree status", e))?;
-
-    Ok(statuses
-        .iter()
-        .any(|entry| entry.status() != git2::Status::CURRENT))
+    let output = spawn_git_command(
+        &command_dir(&service.repo)?,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+        "inspect worktree status",
+    )?;
+    if output.status.success() {
+        Ok(!output.stdout.is_empty())
+    } else {
+        Err(GitError::Other(process_output_detail(&output)))
+    }
 }
 
 fn ensure_checkout_available(service: &GitService, branch_name: &str) -> Result<(), GitError> {
-    if service.repo.state() != git2::RepositoryState::Clean {
+    if super::sequencer::operation_in_progress(&service.repo) {
         return Err(GitError::Other(
             "finish the current repository operation before switching or moving branches".into(),
         ));
@@ -362,26 +357,6 @@ fn ensure_branch_not_in_other_worktree(
         }
     }
     Ok(())
-}
-
-fn current_head_ref(service: &GitService) -> Option<String> {
-    service
-        .repo
-        .head()
-        .ok()
-        .and_then(|head| head.name().map(|name| name.to_string()))
-}
-
-fn rollback_checkout(
-    service: &mut GitService,
-    previous_head_ref: Option<&str>,
-    created_stash: Option<git2::Oid>,
-) {
-    if let Some(previous_head_ref) = previous_head_ref {
-        let _ = restore_head(service, previous_head_ref);
-    }
-
-    restore_stash(service, created_stash, "checkout rollback");
 }
 
 fn ensure_local_checkout_branch(
@@ -431,6 +406,7 @@ fn resolve_remote_branch_by_short_name(
 ) -> Result<Option<(String, git2::Oid)>, GitError> {
     let mut matches = Vec::new();
 
+    let remotes = service.repo.remotes().ok();
     if let Ok(branches) = service.repo.branches(Some(BranchType::Remote)) {
         for branch_result in branches.flatten() {
             let (branch, _) = branch_result;
@@ -438,7 +414,9 @@ fn resolve_remote_branch_by_short_name(
                 Ok(Some(name)) if !name.ends_with("/HEAD") => name.to_string(),
                 _ => continue,
             };
-            let Some((_, short_name)) = full_name.split_once('/') else {
+            let Some((_, short_name)) =
+                super::refs::split_tracking_ref(&full_name, remotes.as_ref())
+            else {
                 continue;
             };
             if short_name != branch_name {
@@ -510,18 +488,6 @@ fn remote_ref_candidate(input: &str) -> (&str, bool) {
         Some(remote_ref) => (remote_ref, true),
         None => (input, false),
     }
-}
-
-fn remote_branch_short_name(remote_ref: &str) -> Result<&str, GitError> {
-    remote_ref
-        .split_once('/')
-        .map(|(_, name)| name)
-        .ok_or_else(|| {
-            GitError::RemoteBranchNotFound(format!(
-                "remote branch '{}' is missing a remote name",
-                remote_ref
-            ))
-        })
 }
 
 /// Find the name of a local branch whose upstream is `remote_ref` (e.g.
@@ -646,6 +612,7 @@ fn matching_remote_branch_refs(
 ) -> Result<Vec<String>, GitError> {
     let mut matches = Vec::new();
 
+    let remotes = service.repo.remotes().ok();
     if let Ok(branches) = service.repo.branches(Some(BranchType::Remote)) {
         for branch_result in branches {
             let (branch, _) =
@@ -655,8 +622,7 @@ fn matching_remote_branch_refs(
                 _ => continue,
             };
 
-            if full_name
-                .split_once('/')
+            if super::refs::split_tracking_ref(&full_name, remotes.as_ref())
                 .map(|(_, short_name)| short_name == branch_name)
                 .unwrap_or(false)
             {
@@ -753,58 +719,73 @@ fn delete_remote_tracking_branch_ref(
         .map_err(|e| wrap_git2_error(&format!("delete remote branch '{remote_ref}'"), e))
 }
 
-fn checkout_local_branch(
+/// Lock the refs before updating the index or writing files. Native Git's
+/// two-tree checkout honors sparse-checkout and configured checkout filters.
+fn checkout_tip(
     service: &GitService,
-    branch_name: &str,
-    after_stash: bool,
+    branch: &str,
+    expected: Oid,
+    target: Oid,
+    operation: &str,
 ) -> Result<(), GitError> {
-    let branch = service
-        .repo
-        .find_branch(branch_name, BranchType::Local)
-        .map_err(|e| GitError::CheckoutFailed {
-            branch: branch_name.to_string(),
-            reason: format!("failed to find local branch: {e}"),
-        })?;
-    let reference = branch.get();
-    let reference_name = reference.name().ok_or_else(|| {
-        GitError::ReferenceBroken(format!(
-            "branch '{}' does not have a valid reference name",
-            branch_name
-        ))
-    })?;
-
-    let target_commit = reference
-        .peel_to_commit()
-        .map_err(|e| GitError::CheckoutFailed {
-            branch: branch_name.to_string(),
-            reason: format!("failed to resolve branch: {e}"),
-        })?;
-
-    let mut checkout = CheckoutBuilder::new();
-    if after_stash {
-        // After a stash the working tree is clean, so force is correct.
-        // Using safe here is wrong: safe mode compares the working tree to the
-        // target commit and sees the old branch's files as "local modifications",
-        // causing it to skip updating them and leaving the tree dirty.
-        checkout.force();
-    } else {
-        checkout.safe();
+    let repo = &service.repo;
+    let destination = format!("refs/heads/{branch}");
+    let mut tx = repo
+        .transaction()
+        .map_err(|e| wrap_git2_error("start checkout", e))?;
+    tx.lock_ref("HEAD")
+        .and_then(|_| tx.lock_ref(&destination))
+        .map_err(|e| wrap_git2_error("lock checkout refs", e))?;
+    let head = repo
+        .find_reference("HEAD")
+        .map_err(|e| wrap_git2_error("read current branch", e))?;
+    let current = head.symbolic_target();
+    if let Some(current) = current.filter(|name| *name != destination) {
+        tx.lock_ref(current)
+            .map_err(|e| wrap_git2_error("lock current branch", e))?;
     }
-    service
-        .repo
-        .checkout_tree(target_commit.as_object(), Some(&mut checkout))
-        .map_err(|e| GitError::CheckoutFailed {
-            branch: branch_name.to_string(),
-            reason: format!("failed to checkout: {e}"),
-        })?;
-
-    service
-        .repo
-        .set_head(reference_name)
-        .map_err(|e| GitError::CheckoutFailed {
-            branch: branch_name.to_string(),
-            reason: format!("failed to update HEAD: {e}"),
-        })
+    if repo.refname_to_id(&destination).ok() != Some(expected) {
+        return Err(GitError::Other(format!(
+            "branch '{branch}' changed during checkout"
+        )));
+    }
+    if expected != target {
+        tx.set_target(&destination, target, None, operation)
+            .map_err(|e| wrap_git2_error("prepare branch update", e))?;
+    }
+    if current != Some(&destination) {
+        tx.set_symbolic_target("HEAD", &destination, None, operation)
+            .map_err(|e| wrap_git2_error("prepare checkout", e))?;
+    }
+    let old = match repo.head() {
+        Ok(head) => head.peel_to_commit().map(|commit| commit.id()),
+        Err(e) if e.code() == git2::ErrorCode::UnbornBranch => {
+            repo.treebuilder(None).and_then(|tree| tree.write())
+        }
+        Err(e) => Err(e),
+    }
+    .map_err(|e| wrap_git2_error("read previous checkout", e))?
+    .to_string();
+    let new = target.to_string();
+    let dir = command_dir(repo)?;
+    let update_tree = |from: &str, to: &str| -> Result<(), GitError> {
+        let output =
+            spawn_git_command(&dir, &["read-tree", "-m", "-u", from, to], "check out tree")?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(GitError::CheckoutFailed {
+                branch: branch.into(),
+                reason: process_output_detail(&output),
+            })
+        }
+    };
+    update_tree(&old, &new)?;
+    if let Err(error) = tx.commit() {
+        update_tree(&new, &old)?;
+        return Err(wrap_git2_error("finish checkout", error));
+    }
+    Ok(())
 }
 
 fn create_local_tracking_branch(
@@ -830,57 +811,26 @@ fn checkout_remote_tip(
     remote_oid: git2::Oid,
     operation: &str,
 ) -> Result<(), GitError> {
-    let context = format!("{operation} checkout to {branch_name}");
+    let context = format!("{operation} checkout to {branch_name} from {remote_ref}");
     ensure_checkout_available(service, branch_name)?;
-    let previous_head_ref = current_head_ref(service);
     let previous = hooks::head_commit(&service.repo);
-
-    let created_stash = maybe_stash_workdir(service, &context)?;
-    let target_commit = find_commit_or(&service.repo, remote_oid)?;
-    let mut checkout = CheckoutBuilder::new();
-    checkout.safe();
-    if let Err(error) = service
+    let expected = service
         .repo
-        .checkout_tree(target_commit.as_object(), Some(&mut checkout))
+        .refname_to_id(&format!("refs/heads/{branch_name}"))
+        .map_err(|e| wrap_git2_error("read destination branch", e))?;
+    if operation == "fast-forward"
+        && expected != remote_oid
+        && !service
+            .repo
+            .graph_descendant_of(remote_oid, expected)
+            .map_err(|e| wrap_git2_error("verify fast-forward", e))?
     {
-        restore_stash(service, created_stash, &context);
-        return Err(GitError::CheckoutFailed {
-            branch: branch_name.to_owned(),
-            reason: format!("failed to check out {remote_ref}: {error}"),
-        });
+        return Err(GitError::Other("branch changed before fast-forward".into()));
     }
-    drop(target_commit);
-
-    let ref_name = format!("refs/heads/{}", branch_name);
-    let update_result: Result<(), GitError> = service
-        .repo
-        .find_reference(&ref_name)
-        .and_then(|mut r| r.set_target(remote_oid, &format!("{operation}: {}", remote_ref)))
-        .map(|_| ())
-        .map_err(|e| GitError::CheckoutFailed {
-            branch: branch_name.to_string(),
-            reason: format!("failed to move '{}' to '{}': {e}", branch_name, remote_ref),
-        });
-
-    if let Err(e) = update_result {
-        rollback_checkout(service, previous_head_ref.as_deref(), created_stash);
-        return Err(e);
-    }
-
-    if let Err(e) = service
-        .repo
-        .set_head(&ref_name)
-        .map_err(|e| GitError::CheckoutFailed {
-            branch: branch_name.to_string(),
-            reason: format!("failed to update HEAD: {e}"),
-        })
-    {
-        rollback_checkout(service, previous_head_ref.as_deref(), created_stash);
-        return Err(e);
-    }
-
-    restore_stash(service, created_stash, &context);
-
+    let stash = maybe_stash_workdir(service, &context)?;
+    let result = checkout_tip(service, branch_name, expected, remote_oid, operation);
+    restore_stash(service, stash, &context);
+    result?;
     run_post_checkout(service, previous);
     Ok(())
 }
@@ -903,19 +853,24 @@ pub(super) fn reset_current_branch_to_commit(
     let current = current_branch_name(service)
         .ok_or_else(|| GitError::Other("no current branch to reset".to_string()))?;
 
-    let reset_type = match mode {
-        ResetMode::Soft => git2::ResetType::Soft,
-        ResetMode::Mixed => git2::ResetType::Mixed,
-        ResetMode::Hard => git2::ResetType::Hard,
+    let option = match mode {
+        ResetMode::Soft => "--soft",
+        ResetMode::Mixed => "--mixed",
+        ResetMode::Hard => "--hard",
     };
-
-    service
-        .repo
-        .reset(commit.as_object(), reset_type, None)
-        .map_err(|e| GitError::ResetFailed {
+    let output = spawn_git_command(
+        &command_dir(&service.repo)?,
+        &["reset", option, &commit.id().to_string()],
+        "reset branch",
+    )?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(GitError::ResetFailed {
             branch: current,
-            reason: format!("failed to reset: {e}"),
+            reason: process_output_detail(&output),
         })
+    }
 }
 
 pub(super) fn fast_forward_branch_to_branch(
@@ -977,59 +932,28 @@ pub(super) fn fast_forward_branch_to_branch(
             });
         }
 
-        let commit =
-            find_commit_or(&service.repo, target_oid).map_err(|e| GitError::FastForwardFailed {
-                branch: source_branch.to_string(),
-                reason: format!("failed to load target commit: {e}"),
-            })?;
-        let mut checkout = CheckoutBuilder::new();
-        checkout.safe();
-        service
-            .repo
-            .checkout_tree(commit.as_object(), Some(&mut checkout))
-            .map_err(|e| GitError::FastForwardFailed {
-                branch: source_branch.to_string(),
-                reason: format!("failed to checkout target tree: {e}"),
-            })?;
-    }
-
-    let ref_name = format!("refs/heads/{}", source_branch);
-    service
-        .repo
-        .find_reference(&ref_name)
-        .and_then(|mut r| r.set_target(target_oid, &format!("fast-forward to {}", target_branch)))
-        .map(|_| ())
-        .map_err(|e| GitError::FastForwardFailed {
-            branch: source_branch.to_string(),
-            reason: format!("failed to advance '{}': {e}", source_branch),
-        })?;
-
-    if is_current {
-        service
-            .repo
-            .set_head(&ref_name)
-            .map_err(|e| GitError::FastForwardFailed {
-                branch: source_branch.to_string(),
-                reason: format!("failed to update HEAD: {e}"),
-            })?;
-        // Git runs post-merge for a fast-forward of the current branch.
+        checkout_tip(
+            service,
+            source_branch,
+            source_oid,
+            target_oid,
+            "fast-forward",
+        )?;
         hooks::run(&service.repo, PostHook::Merge { squash: false });
+    } else {
+        service
+            .repo
+            .reference_matching(
+                &format!("refs/heads/{source_branch}"),
+                target_oid,
+                true,
+                source_oid,
+                &format!("fast-forward to {target_branch}"),
+            )
+            .map_err(|e| GitError::FastForwardFailed {
+                branch: source_branch.into(),
+                reason: e.to_string(),
+            })?;
     }
-
     Ok(())
-}
-
-fn restore_head(service: &GitService, reference_name: &str) -> Result<(), GitError> {
-    let _ = find_reference_or(&service.repo, reference_name)?;
-    service
-        .repo
-        .set_head(reference_name)
-        .map_err(|e| wrap_git2_error(&format!("restore HEAD to '{reference_name}'"), e))?;
-
-    let mut checkout = CheckoutBuilder::new();
-    checkout.safe();
-    service
-        .repo
-        .checkout_head(Some(&mut checkout))
-        .map_err(|e| wrap_git2_error(&format!("restore working tree for '{reference_name}'"), e))
 }

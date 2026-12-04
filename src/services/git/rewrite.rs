@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use git2::{ObjectType, Oid, Repository, RepositoryState, Sort};
+use git2::{ObjectType, Oid, Repository, Sort};
 
 use super::helpers::wrap_git2_error;
 use super::hooks::{self, PostHook, RewriteCommand};
@@ -17,7 +17,7 @@ pub(super) struct BranchRewrite<'a> {
 
 impl<'a> BranchRewrite<'a> {
     pub fn start(repo: &'a Repository, selected: Oid) -> Result<Self, GitError> {
-        if repo.state() != RepositoryState::Clean {
+        if super::sequencer::operation_in_progress(repo) {
             return Err(GitError::Other(
                 "finish the current Git operation before rewriting history".into(),
             ));
@@ -119,7 +119,7 @@ impl<'a> BranchRewrite<'a> {
             .map_err(|e| wrap_git2_error("verify branch", e))?;
         if head.name() != Some(&self.branch)
             || head.target() != Some(self.tip)
-            || self.repo.state() != RepositoryState::Clean
+            || super::sequencer::operation_in_progress(self.repo)
         {
             return Err(GitError::Other(
                 "repository changed during history rewrite".into(),

@@ -126,12 +126,13 @@ pub fn build_table_with_tag_remotes(
     // `upstream_branch` share the same table identity, so Lua-side
     // equality and reference caches behave intuitively.
     let remote_branches_table = lua.create_table()?;
-    let mut remote_lookup: HashMap<(String, String), Table> = HashMap::new();
+    let mut remote_lookup: HashMap<String, Table> = HashMap::new();
     for (i, remote) in remotes.iter().enumerate() {
         let t = build_remote_branch(lua, remote)?;
-        let key = (
-            remote.remote_name.clone().unwrap_or_default(),
-            remote.name.clone(),
+        let key = format!(
+            "{}/{}",
+            remote.remote_name.as_deref().unwrap_or_default(),
+            remote.name
         );
         remote_lookup.insert(key, t.clone());
         remote_branches_table.raw_set(i + 1, t)?;
@@ -202,7 +203,7 @@ fn build_tag(lua: &Lua, tag: &RepoRef, remote_names: &[String]) -> mlua::Result<
 fn build_local_branch(
     lua: &Lua,
     local: &RepoRef,
-    remote_lookup: &HashMap<(String, String), Table>,
+    remote_lookup: &HashMap<String, Table>,
 ) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     t.set("name", local.name.as_str())?;
@@ -211,7 +212,7 @@ fn build_local_branch(
     let upstream = local
         .upstream_ref
         .as_deref()
-        .and_then(|short| resolve_upstream(short, remote_lookup));
+        .and_then(|short| remote_lookup.get(short).cloned());
     match upstream {
         Some(remote) => {
             t.set("upstream_branch", remote)?;
@@ -229,20 +230,6 @@ fn build_remote_branch(lua: &Lua, remote: &RepoRef) -> mlua::Result<Table> {
     t.set("remote_name", remote.remote_name.as_deref().unwrap_or(""))?;
     t.set("hash", remote.target_hash.as_str())?;
     Ok(t)
-}
-
-/// libgit2 surfaces the upstream as `"<remote>/<branch>"` (its short form,
-/// e.g. `"origin/main"`). Pre-built remote tables are indexed by the same
-/// `(remote_name, branch_name)` pair so the lookup hands back the canonical
-/// table the top-level `remote_branches` list also points at.
-fn resolve_upstream(
-    short: &str,
-    remote_lookup: &HashMap<(String, String), Table>,
-) -> Option<Table> {
-    let (remote_name, branch_name) = short.split_once('/')?;
-    remote_lookup
-        .get(&(remote_name.to_string(), branch_name.to_string()))
-        .cloned()
 }
 
 fn rewordable_commit_hashes(

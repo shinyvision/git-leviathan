@@ -15,7 +15,7 @@ pub(super) fn cherry_pick_commit(
     commit_hash: &str,
     immediate_commit: bool,
 ) -> Result<CherryPickStatus, GitError> {
-    if service.repo.state() != git2::RepositoryState::Clean {
+    if super::sequencer::operation_in_progress(&service.repo) {
         return Err(GitError::Other(
             "finish the current repository operation before cherry-picking".into(),
         ));
@@ -32,6 +32,9 @@ pub(super) fn cherry_pick_commit(
 
     let repo_dir = command_dir(&service.repo)?;
 
+    let baseline = (!immediate_commit)
+        .then(|| super::sequencer::InPlaceBaseline::capture(service))
+        .transpose()?;
     let created_stash = if immediate_commit {
         maybe_stash_workdir(service, "before cherry-pick")?
     } else {
@@ -59,6 +62,9 @@ pub(super) fn cherry_pick_commit(
 
     if !output.status.success() {
         if index_has_conflicts(&service.repo) || cherry_pick_mentions_conflict(&output) {
+            if let Some(baseline) = baseline {
+                baseline.pause(service, "cherry-pick")?;
+            }
             super::sequencer::remember_stash(service, "cherry-pick", created_stash);
             return Ok(CherryPickStatus::Conflicted);
         }

@@ -4,6 +4,38 @@ use crate::services::git_error::GitError;
 use git2::{Branch, BranchType, Commit, ErrorClass, ErrorCode, Oid, Reference, Repository};
 use std::process::Output;
 
+pub(super) fn commit_message_text<'a>(commit: &'a git2::Commit<'_>) -> std::borrow::Cow<'a, str> {
+    let bytes = commit.message_bytes();
+    if let Some(encoding) = commit
+        .message_encoding()
+        .and_then(|name| encoding_rs::Encoding::for_label(name.as_bytes()))
+    {
+        return encoding.decode_without_bom_handling(bytes).0;
+    }
+    String::from_utf8_lossy(bytes)
+}
+
+pub(super) fn commit_summary(commit: &git2::Commit<'_>) -> String {
+    if commit.message_encoding().is_none() {
+        if let Some(summary) = commit.summary() {
+            return summary.to_owned();
+        }
+    }
+    let text = commit_message_text(commit);
+    let summary = text
+        .trim_start()
+        .lines()
+        .take_while(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if summary.is_empty() {
+        "(no summary)".into()
+    } else {
+        summary
+    }
+}
+
 /// Classify a `git2::Error` into the narrowest `GitError` variant from its
 /// class+code. `op` is a short imperative label (e.g. "rename branch") that
 /// flows into "<op> failed: <reason>" messages.

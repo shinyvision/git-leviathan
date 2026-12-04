@@ -30,7 +30,7 @@ pub(super) fn rebase_current_onto(
             source_branch
         )));
     }
-    if service.repo.state() != git2::RepositoryState::Clean {
+    if super::sequencer::operation_in_progress(&service.repo) {
         return Err(GitError::Other(
             "finish the current repository operation before rebasing".to_string(),
         ));

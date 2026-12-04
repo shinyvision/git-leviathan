@@ -191,7 +191,9 @@ fn load_commits(
         let author = commit.author();
         commits.push(CommitSnapshot {
             hash: oid.to_string(),
-            message: commit.message().unwrap_or("").trim_end().to_string(),
+            message: super::helpers::commit_message_text(&commit)
+                .trim_end()
+                .to_owned(),
             author_name: author.name().unwrap_or("Unknown").to_string(),
             authored_at: author.when().seconds(),
             authored_offset_minutes: author.when().offset_minutes(),
@@ -284,6 +286,33 @@ mod tests {
         assert_eq!(
             refs_snapshot.default_remote_name,
             Some("origin".to_string())
+        );
+    }
+    #[test]
+    fn history_decodes_the_declared_message_encoding() {
+        let (temp, repo) = test_support::init_test_repo("encoded_message");
+        let base = repo.head().unwrap().peel_to_commit().unwrap();
+        let mut raw = format!("tree {}\nparent {}\nauthor Test <t@example.invalid> 1000000000 +0000\ncommitter Test <t@example.invalid> 1000000000 +0000\nencoding ISO-8859-1\n\n",base.tree_id(),base.id()).into_bytes();
+        raw.extend_from_slice(b"R\xe9parer le d\xe9p\xf4t\n");
+        let oid = repo
+            .odb()
+            .unwrap()
+            .write(git2::ObjectType::Commit, &raw)
+            .unwrap();
+        repo.head()
+            .unwrap()
+            .set_target(oid, "encoded commit")
+            .unwrap();
+        let service = GitService::open(temp.path_str()).unwrap();
+        assert_eq!(
+            service
+                .load_repo(10)
+                .commits
+                .iter()
+                .find(|c| c.hash == oid.to_string())
+                .unwrap()
+                .message,
+            "Réparer le dépôt"
         );
     }
 }

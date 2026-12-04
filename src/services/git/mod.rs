@@ -10,6 +10,7 @@ mod loader;
 mod media_diff;
 mod merge;
 mod notice;
+mod paths;
 pub(super) mod process;
 mod push;
 mod rebase;
@@ -1774,5 +1775,90 @@ mod tests {
             b"uncommitted staged draft\n"
         );
         assert!(stashes::load_stashes(&service).is_empty());
+    }
+    #[test]
+    fn fast_forward_with_a_locked_destination_preserves_the_original_index_and_tree() {
+        let (temp, repo) = init_test_repo("ff_locked");
+        let branch = repo.head().unwrap().shorthand().unwrap().to_owned();
+        create_branch(&repo, "topic");
+        checkout_branch_for_setup(&repo, "topic");
+        write_file(&temp.path, "tracked.txt", "topic");
+        commit_all(&repo, "topic");
+        checkout_branch_for_setup(&repo, &branch);
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let before = repo.head().unwrap().target();
+        let mut writer = repo.transaction().unwrap();
+        writer.lock_ref(&format!("refs/heads/{branch}")).unwrap();
+        assert!(service
+            .fast_forward_branch_to_branch(&branch, "topic")
+            .is_err());
+        assert_eq!(repo.head().unwrap().target(), before);
+        assert!(service.load_dirty_snapshot().is_none());
+        assert_eq!(fs::read(temp.path.join("tracked.txt")).unwrap(), b"base\n");
+    }
+
+    #[test]
+    fn switching_branches_respects_checkout_encoding_and_sparse_exclusions() {
+        let (temp, repo) = init_test_repo("checkout_git_filters");
+        configure_test_signature(&repo);
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .current_dir(&temp.path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            result.stdout
+        };
+        let branch = repo.head().unwrap().shorthand().unwrap().to_owned();
+        git(&["switch", "-c", "topic"]);
+        write_file(
+            &temp.path,
+            ".gitattributes",
+            "include/*.utf16 text working-tree-encoding=UTF-16\n",
+        );
+        write_file(&temp.path, "omit/file", "excluded");
+        fs::create_dir(temp.path.join("include")).unwrap();
+        let original: Vec<u8> = [0xfeff]
+            .into_iter()
+            .chain("hello\n".encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        fs::write(temp.path.join("include/file.utf16"), &original).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "topic"]);
+        git(&["switch", &branch]);
+        git(&["sparse-checkout", "set", "include"]);
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        service.checkout_branch("topic").unwrap();
+        assert_eq!(
+            fs::read(temp.path.join("include/file.utf16")).unwrap(),
+            original
+        );
+        assert!(!temp.path.join("omit/file").exists());
+        assert_eq!(git(&["ls-files", "-t", "omit/file"]), b"S omit/file\n");
+        assert!(git(&["status", "--porcelain"]).is_empty());
+    }
+
+    #[test]
+    fn slash_named_remote_preserves_its_owner_and_actual_branch_name() {
+        let (temp, repo) = init_test_repo("nested_remote_name");
+        let remote = init_bare_test_repo("nested_remote_server").0;
+        add_remote(&repo, "team/upstream", remote.path_str());
+        push_refspec(&repo, "team/upstream", "HEAD:refs/heads/feature");
+        fetch_remote(&repo, "team/upstream");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let refs = service.load_repo(10).refs;
+        assert!(refs
+            .iter()
+            .any(|r| r.name == "feature" && r.remote_name.as_deref() == Some("team/upstream")));
+        service
+            .checkout_remote_branch("team/upstream/feature")
+            .unwrap();
+        assert_eq!(service.current_branch_name().as_deref(), Some("feature"));
     }
 }

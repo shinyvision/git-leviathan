@@ -116,7 +116,8 @@ pub(super) fn pull_current_branch(
     service: &GitService,
     target: Option<&PushTarget>,
 ) -> Result<(), GitError> {
-    if service.repo.state() != git2::RepositoryState::Clean || index_has_conflicts(&service.repo) {
+    if super::sequencer::operation_in_progress(&service.repo) || index_has_conflicts(&service.repo)
+    {
         return Err(GitError::Other(
             "finish the current repository operation before pulling".into(),
         ));

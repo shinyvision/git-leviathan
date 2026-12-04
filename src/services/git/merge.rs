@@ -27,7 +27,7 @@ pub(super) fn merge_branch_into(
             source_branch
         )));
     }
-    if service.repo.state() != git2::RepositoryState::Clean {
+    if super::sequencer::operation_in_progress(&service.repo) {
         return Err(GitError::Other(
             "finish the current repository operation before merging branches".to_string(),
         ));

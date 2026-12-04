@@ -1,4 +1,4 @@
-use std::{cell::RefCell, path::Path};
+use std::cell::RefCell;
 
 use crate::services::git_error::GitError;
 
@@ -142,10 +142,11 @@ pub(super) fn load_working_tree_diff(
     let repo = &service.repo;
     let old_path = super::working_tree::dirty_diff_old_path(repo, file_path, is_staged)?;
     let mut opts = git2::DiffOptions::new();
-    opts.pathspec(file_path).disable_pathspec_match(true);
+    opts.pathspec(super::paths::bytes(file_path).as_ref())
+        .disable_pathspec_match(true);
 
     if old_path != file_path {
-        opts.pathspec(&old_path);
+        opts.pathspec(super::paths::bytes(&old_path).as_ref());
     }
     let mut diff = if is_staged {
         let head_tree = repo
@@ -228,12 +229,12 @@ fn signature_for_paths(
             .ok()
             .and_then(|h| h.peel_to_commit().ok())
             .and_then(|c| c.tree().ok())
-            .and_then(|t| t.get_path(Path::new(old_path)).ok())
+            .and_then(|t| t.get_path(&super::paths::native(old_path)).ok())
             .map(|e| left_key(e.id(), e.filemode() as u32));
         let index = repo
             .index()
             .ok()
-            .and_then(|i| i.get_path(Path::new(file_path), 0))
+            .and_then(|i| i.get_path(&super::paths::native(file_path), 0))
             .map(|e| format!("{:o}:{}", e.mode, e.id));
         DirtyDiffSignature {
             left: head,
@@ -243,11 +244,11 @@ fn signature_for_paths(
         let index = repo
             .index()
             .ok()
-            .and_then(|i| i.get_path(Path::new(old_path), 0))
+            .and_then(|i| i.get_path(&super::paths::native(old_path), 0))
             .map(|e| left_key(e.id, e.mode));
         let workdir = repo
             .workdir()
-            .map(|wd| wd.join(file_path))
+            .map(|wd| wd.join(super::paths::native(file_path)))
             .and_then(|p| std::fs::symlink_metadata(&p).ok())
             .map(|m| {
                 let size = m.len();
@@ -293,7 +294,8 @@ fn load_commit_file_diff_from_repo(
     file_path: &str,
 ) -> Result<WorkingTreeDiffResult, GitError> {
     let mut opts = git2::DiffOptions::new();
-    opts.pathspec(file_path).disable_pathspec_match(true);
+    opts.pathspec(super::paths::bytes(file_path).as_ref())
+        .disable_pathspec_match(true);
 
     let commit_oid = git2::Oid::from_str(commit_hash)
         .map_err(|e| GitError::Other(format!("invalid commit hash: {e}")))?;
@@ -310,7 +312,7 @@ fn load_commit_file_diff_from_repo(
         if let Some(untracked_tree) = stash_untracked_tree_for_path(repo, &commit, file_path) {
             let mut untracked_opts = git2::DiffOptions::new();
             untracked_opts
-                .pathspec(file_path)
+                .pathspec(super::paths::bytes(file_path).as_ref())
                 .disable_pathspec_match(true);
             let untracked_diff = repo
                 .diff_tree_to_tree(None, Some(&untracked_tree), Some(&mut untracked_opts))
@@ -338,7 +340,7 @@ fn stash_untracked_tree_for_path<'repo>(
         return None;
     }
     let tree = commit.parent(2).ok().and_then(|p| p.tree().ok())?;
-    tree.get_path(Path::new(file_path)).ok()?;
+    tree.get_path(&super::paths::native(file_path)).ok()?;
     Some(tree)
 }
 
@@ -363,7 +365,7 @@ where
                 .new_file()
                 .path()
                 .or_else(|| delta.old_file().path())
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(super::paths::display)
                 .unwrap_or_default();
             *in_target_file.borrow_mut() = path == file_path;
             let old_mode = u32::from(delta.old_file().mode());
@@ -528,7 +530,10 @@ impl FileContent {
 }
 
 fn content_from_workdir(repo: &git2::Repository, file_path: &str) -> FileContent {
-    let Some(path) = repo.workdir().map(|wd| wd.join(file_path)) else {
+    let Some(path) = repo
+        .workdir()
+        .map(|wd| wd.join(super::paths::native(file_path)))
+    else {
         return FileContent::missing();
     };
     let Ok(meta) = std::fs::metadata(&path) else {
@@ -560,7 +565,7 @@ fn content_from_index(repo: &git2::Repository, file_path: &str) -> FileContent {
     let Some(entry) = repo
         .index()
         .ok()
-        .and_then(|index| index.get_path(Path::new(file_path), 0))
+        .and_then(|index| index.get_path(&super::paths::native(file_path), 0))
     else {
         return FileContent::missing();
     };
@@ -575,7 +580,8 @@ fn content_from_tree(
     tree: Option<&git2::Tree<'_>>,
     file_path: &str,
 ) -> FileContent {
-    let Some(entry) = tree.and_then(|tree| tree.get_path(Path::new(file_path)).ok()) else {
+    let Some(entry) = tree.and_then(|tree| tree.get_path(&super::paths::native(file_path)).ok())
+    else {
         return FileContent::missing();
     };
     let Ok(blob) = repo.find_blob(entry.id()) else {

@@ -1,4 +1,5 @@
 use git2::{Oid, RepositoryState, Status, StatusEntry, StatusOptions, StatusShow};
+#[cfg(test)]
 use std::path::Path;
 
 use crate::{
@@ -53,7 +54,7 @@ pub(super) fn load_dirty_snapshot(service: &GitService) -> Option<DirtySnapshot>
     unstaged_files.sort_by(|left, right| left.path.cmp(&right.path));
 
     let snapshot = DirtySnapshot {
-        operation: operation_for_state(service.repo.state()),
+        operation: operation_for_repo(&service.repo),
         conflicted_files,
         staged_files,
         unstaged_files,
@@ -62,8 +63,11 @@ pub(super) fn load_dirty_snapshot(service: &GitService) -> Option<DirtySnapshot>
     snapshot.needs_working_tree_row().then_some(snapshot)
 }
 
-pub(super) fn operation_for_state(state: RepositoryState) -> WorkingTreeOperation {
-    match state {
+pub(super) fn operation_for_repo(repo: &git2::Repository) -> WorkingTreeOperation {
+    match repo.state() {
+        RepositoryState::Clean if super::sequencer::in_place_pick(repo) => {
+            WorkingTreeOperation::CherryPick
+        }
         RepositoryState::Merge => WorkingTreeOperation::Merge,
         RepositoryState::CherryPick | RepositoryState::CherryPickSequence => {
             WorkingTreeOperation::CherryPick
@@ -201,7 +205,7 @@ pub(super) fn unstage_files(service: &GitService, paths: &[String]) -> Result<()
 
 // Git takes the index lock for the entire operation. Literal NUL-delimited
 // paths preserve wildcard characters and newlines in multiselections.
-fn update_index_paths(
+pub(super) fn update_index_paths(
     service: &GitService,
     args: &[&str],
     paths: &[String],
@@ -220,7 +224,7 @@ fn update_index_paths(
         .args(["--pathspec-from-file=-", "--pathspec-file-nul"]);
     let mut input = Vec::new();
     for path in paths {
-        input.extend_from_slice(path.as_bytes());
+        input.extend_from_slice(&super::paths::bytes(path));
         input.push(0);
     }
     let output = spawn_program(command, &input, "update index paths")?;
@@ -243,6 +247,27 @@ pub(super) fn unstage_all_dirty_changes(service: &mut GitService) -> Result<(), 
     unstage_files(service, &paths)
 }
 
+pub(super) fn restore_index_file(
+    service: &GitService,
+    path: &str,
+    stage: Option<&str>,
+) -> Result<(), GitError> {
+    let mut command = std::process::Command::new("git");
+    command
+        .current_dir(command_dir(&service.repo)?)
+        .args(["checkout-index", "--force"]);
+    command
+        .args(stage)
+        .arg("--")
+        .arg(super::paths::native(path));
+    let output = spawn_program(command, &[], "restore indexed file")?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(GitError::Other(process_output_detail(&output)))
+    }
+}
+
 pub(super) fn discard_file(service: &mut GitService, path: &str) -> Result<(), GitError> {
     if path.is_empty() {
         return Err(GitError::Other("file path cannot be empty".to_string()));
@@ -252,7 +277,7 @@ pub(super) fn discard_file(service: &mut GitService, path: &str) -> Result<(), G
     let paths = expand_rename_sources(&service.repo, paths, StatusShow::Index)?;
     if let Some(workdir) = service.repo.workdir() {
         for source in paths.iter().filter(|source| source.as_str() != path) {
-            match workdir.join(source).symlink_metadata() {
+            match workdir.join(super::paths::native(source)).symlink_metadata() {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Ok(_) => return Err(GitError::Other(format!(
                     "move '{source}' before discarding this rename; it contains a separate working-tree entry"
@@ -268,20 +293,13 @@ pub(super) fn discard_file(service: &mut GitService, path: &str) -> Result<(), G
     for path in &paths {
         let in_head = head_tree
             .as_ref()
-            .and_then(|tree| tree.get_path(Path::new(path)).ok())
+            .and_then(|tree| tree.get_path(&super::paths::native(path)).ok())
             .is_some();
 
         if in_head {
-            let output = spawn_git_command(
-                &command_dir(&service.repo)?,
-                &["checkout-index", "--force", "--", path],
-                "restore file",
-            )?;
-            if !output.status.success() {
-                return Err(GitError::Other(process_output_detail(&output)));
-            }
+            restore_index_file(service, path, None)?;
         } else if let Some(workdir) = service.repo.workdir() {
-            let full = workdir.join(Path::new(path));
+            let full = workdir.join(super::paths::native(path));
             if full.symlink_metadata().is_ok() {
                 std::fs::remove_file(&full)
                     .map_err(|e| GitError::Other(format!("failed to delete '{}': {e}", path)))?;
@@ -292,9 +310,54 @@ pub(super) fn discard_file(service: &mut GitService, path: &str) -> Result<(), G
     Ok(())
 }
 
+fn protect_ignored_files(
+    dir: &str,
+    tree: &git2::Tree<'_>,
+    collapse_dirs: bool,
+) -> Result<(), GitError> {
+    let mut args = vec![
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "-z",
+    ];
+    if collapse_dirs {
+        args.push("--directory");
+    }
+    let output = spawn_git_command(dir, &args, "check ignored files")?;
+    if !output.status.success() {
+        return Err(GitError::Other(process_output_detail(&output)));
+    }
+    for bytes in output.stdout.split(|b| *b == 0).filter(|b| !b.is_empty()) {
+        let directory = bytes.ends_with(b"/");
+        let name = super::paths::from_bytes(bytes.strip_suffix(b"/").unwrap_or(bytes));
+        let path = super::paths::native(&name);
+        for ancestor in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(entry) = tree.get_path(ancestor) {
+                if entry.kind() != Some(git2::ObjectType::Tree) || (!directory && ancestor == path)
+                {
+                    return Err(GitError::Other(format!("move ignored path '{name}' before discarding changes; restoring HEAD would overwrite it")));
+                }
+                if collapse_dirs && directory && ancestor == path {
+                    // Expand only when an ignored directory overlaps a tree
+                    // in HEAD, so unrelated ignored children remain harmless.
+                    return protect_ignored_files(dir, tree, false);
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn discard_all_dirty_changes(service: &mut GitService) -> Result<(), GitError> {
     let repo_dir = command_dir(&service.repo)?;
-    let args: &[&str] = if head_object(service)?.is_some() {
+    let args: &[&str] = if let Some(head) = head_object(service)? {
+        let tree = head
+            .peel_to_tree()
+            .map_err(|e| wrap_git2_error("read discard target", e))?;
+        protect_ignored_files(&repo_dir, &tree, true)?;
         &["reset", "--hard", "HEAD"]
     } else {
         &["read-tree", "--empty"]
@@ -335,10 +398,7 @@ pub(super) fn mark_all_conflicts_resolved(service: &mut GitService) -> Result<()
             .into_iter()
             .flatten()
         {
-            paths.push(
-                String::from_utf8(entry.path)
-                    .map_err(|_| GitError::Other("conflicted filename is not UTF-8".into()))?,
-            );
+            paths.push(super::paths::from_bytes(&entry.path));
         }
     }
     paths.sort_unstable();
@@ -355,10 +415,10 @@ pub(super) fn dirty_diff_old_path(
         repo.head()
             .ok()
             .and_then(|h| h.peel_to_tree().ok())
-            .is_some_and(|tree| tree.get_path(Path::new(path)).is_ok())
+            .is_some_and(|tree| tree.get_path(&super::paths::native(path)).is_ok())
     } else {
         repo.index()
-            .is_ok_and(|idx| idx.get_path(Path::new(path), 0).is_some())
+            .is_ok_and(|idx| idx.get_path(&super::paths::native(path), 0).is_some())
     };
     if source_exists {
         return Ok(path.to_owned());
@@ -403,8 +463,8 @@ fn expand_rename_sources(
         if old == new {
             continue;
         }
-        let old = old.to_string_lossy().into_owned();
-        let new = new.to_string_lossy().into_owned();
+        let old = super::paths::display(old);
+        let new = super::paths::display(new);
         if paths.contains(&new) && !paths.contains(&old) {
             paths.push(old);
         }
@@ -470,7 +530,7 @@ fn status_path(entry: &StatusEntry<'_>, side: StatusShow) -> String {
                 .new_file()
                 .path()
                 .or_else(|| delta.old_file().path())
-                .map(|path| path.to_string_lossy().into_owned())
+                .map(super::paths::display)
         })
         .or_else(|| entry.path().map(ToString::to_string))
         .unwrap_or_default()
@@ -622,6 +682,21 @@ mod tests {
     }
 
     #[test]
+    fn discard_all_keeps_ignored_files_inside_a_tracked_path() {
+        let (temp, repo) = init_test_repo("ignored_obstruction");
+        write_file(&temp.path, ".gitignore", "*.cache\n");
+        commit_all(&repo, "ignore cache");
+        std::fs::remove_file(temp.path.join("tracked.txt")).unwrap();
+        write_file(&temp.path, "tracked.txt/local.cache", "local data");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        assert!(discard_all_dirty_changes(&mut service).is_err());
+        assert_eq!(
+            std::fs::read(temp.path.join("tracked.txt/local.cache")).unwrap(),
+            b"local data"
+        );
+    }
+
+    #[test]
     fn discard_all_restores_recreated_file_and_preserves_ignored_files() {
         let (temp, repo) = init_test_repo("discard_recreated");
         write_file(&temp.path, ".gitignore", "ignored\n");
@@ -702,5 +777,31 @@ mod tests {
             "no staged changes should remain after unstage all, got: {:?}",
             after.staged_files
         );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn discard_addresses_byte_filenames_independently_of_utf8_lookalikes() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let (temp, repo) = init_test_repo("raw_filename");
+        let byte_path = temp.path.join(OsStr::from_bytes(b"draft-\xff.txt"));
+        let unicode_path = temp.path.join("draft-�.txt");
+        std::fs::write(&byte_path, b"base A").unwrap();
+        std::fs::write(&unicode_path, b"base B").unwrap();
+        commit_all(&repo, "two distinct names");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        std::fs::write(&byte_path, b"edit A").unwrap();
+        std::fs::write(&unicode_path, b"edit B").unwrap();
+        service.stage_file("draft-�.txt").unwrap();
+        let before = service.load_dirty_snapshot().unwrap();
+        let selected = &before.unstaged_files[0].path;
+        assert_ne!(selected, &before.staged_files[0].path);
+        let diff = service.load_working_tree_diff(selected, false).unwrap();
+        assert_eq!(diff.new_file_content.as_deref(), Some("edit A"));
+        service.discard_file(selected).unwrap();
+        assert_eq!(std::fs::read(&byte_path).unwrap(), b"base A");
+        assert_eq!(std::fs::read(&unicode_path).unwrap(), b"edit B");
+        let after = service.load_dirty_snapshot().unwrap();
+        assert!(after.unstaged_files.is_empty());
+        assert_eq!(after.staged_files[0].path, "draft-�.txt");
     }
 }

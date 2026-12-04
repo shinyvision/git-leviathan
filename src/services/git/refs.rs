@@ -4,6 +4,24 @@ use crate::services::{RepoRef, RepoRefKind};
 
 use super::GitService;
 
+pub(super) fn split_tracking_ref<'a>(
+    name: &'a str,
+    remotes: Option<&git2::string_array::StringArray>,
+) -> Option<(&'a str, &'a str)> {
+    let owner = remotes
+        .into_iter()
+        .flat_map(|list| list.iter().flatten())
+        .filter(|remote| {
+            name.strip_prefix(remote)
+                .is_some_and(|tail| tail.starts_with('/'))
+        })
+        .max_by_key(|remote| remote.len());
+    match owner {
+        Some(remote) => Some((&name[..remote.len()], &name[remote.len() + 1..])),
+        None => name.split_once('/'),
+    }
+}
+
 pub(super) fn load_refs(service: &GitService) -> Vec<RepoRef> {
     let mut refs = Vec::new();
 
@@ -33,6 +51,7 @@ pub(super) fn load_refs(service: &GitService) -> Vec<RepoRef> {
         }
     }
 
+    let remotes = service.repo.remotes().ok();
     if let Ok(branches) = service.repo.branches(Some(BranchType::Remote)) {
         for branch_result in branches.flatten() {
             let (branch, _) = branch_result;
@@ -45,13 +64,9 @@ pub(super) fn load_refs(service: &GitService) -> Vec<RepoRef> {
                 Err(_) => continue,
             };
 
-            let (remote_name, name) = match full_name.find('/') {
-                Some(pos) => (
-                    Some(full_name[..pos].to_string()),
-                    full_name[pos + 1..].to_string(),
-                ),
-                None => (None, full_name.clone()),
-            };
+            let (remote_name, name) = split_tracking_ref(&full_name, remotes.as_ref())
+                .map(|(owner, branch)| (Some(owner.to_owned()), branch.to_owned()))
+                .unwrap_or((None, full_name));
 
             refs.push(RepoRef {
                 name,

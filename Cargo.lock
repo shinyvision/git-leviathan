@@ -1807,6 +1807,7 @@ dependencies = [
  "chrono",
  "cpal",
  "dirs",
+ "encoding_rs",
  "flate2",
  "git2",
  "git_leviathan_plugin_api",

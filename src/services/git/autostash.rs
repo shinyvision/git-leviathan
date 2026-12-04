@@ -1,4 +1,4 @@
-use git2::{Oid, StashFlags};
+use git2::Oid;
 
 use super::checkout::workdir_has_changes;
 use super::helpers::{command_dir, index_has_conflicts, process_output_detail};
@@ -14,28 +14,51 @@ pub(super) fn maybe_stash_workdir(
         return Ok(None);
     }
 
-    let signature = service
-        .repo
-        .signature()
-        .or_else(|_| git2::Signature::now("Git Leviathan", "git-leviathan@example.invalid"))
-        .map_err(|e| GitError::StashFailed(format!("failed to create stash signature: {e}")))?;
-
-    let message = format!("Git Leviathan auto-stash {context}");
-    match service.repo.stash_save2(
-        &signature,
-        Some(&message),
-        Some(StashFlags::INCLUDE_UNTRACKED),
-    ) {
-        Ok(oid) => Ok(Some(oid)),
-        // libgit2 returns ENOTFOUND when its own diff sees no stashable content,
-        // even though `workdir_has_changes` flagged the tree (e.g. submodule
-        // state, mode-only differences). Treat as "no stash needed".
-        Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
-        Err(e) => Err(GitError::StashFailed(format!(
-            "failed to stash local changes {}: {e}",
-            context
-        ))),
+    // A linked worktree may push another stash before we can read refs/stash.
+    // Identify this push by its unique message as Git applies checkout filters.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let message = format!(
+        "Git Leviathan auto-stash {context} [{}.{}.{id}]",
+        std::process::id(),
+        epoch
+    );
+    let output = stash_command(
+        service,
+        &["stash", "push", "--include-untracked", "-m", &message],
+    )?;
+    if !output.status.success() {
+        return Err(GitError::StashFailed(process_output_detail(&output)));
     }
+    let log = service
+        .repo
+        .reflog("refs/stash")
+        .map_err(|e| GitError::StashFailed(e.to_string()))?;
+    Ok(log
+        .iter()
+        .find(|e| e.message().is_some_and(|s| s.ends_with(&message)))
+        .map(|entry| entry.id_new()))
+}
+
+pub(super) fn stash_command(
+    service: &GitService,
+    command: &[&str],
+) -> Result<std::process::Output, GitError> {
+    let mut args = Vec::new();
+    if service.repo.signature().is_err() {
+        args.extend([
+            "-c",
+            "user.name=Git Leviathan",
+            "-c",
+            "user.email=git-leviathan@example.invalid",
+        ]);
+    }
+    args.extend_from_slice(command);
+    spawn_git_command(&command_dir(&service.repo)?, &args, "save local changes")
 }
 
 fn wait_for_clean_workdir(service: &GitService) -> bool {

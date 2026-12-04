@@ -9,6 +9,7 @@
 //! | commit          | first parent's tree     | commit tree     |
 //! | merged          | oldest commit's parent  | newest commit   |
 
+#[cfg(test)]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -167,7 +168,7 @@ fn source_from_index(repo: &Repository, file_path: &str, limit: u64) -> MediaSou
     let Some(entry) = repo
         .index()
         .ok()
-        .and_then(|index| index.get_path(Path::new(file_path), 0))
+        .and_then(|index| index.get_path(&super::paths::native(file_path), 0))
     else {
         return MediaSource::Missing;
     };
@@ -180,7 +181,8 @@ fn source_from_tree(
     file_path: &str,
     limit: u64,
 ) -> MediaSource {
-    let Some(entry) = tree.and_then(|tree| tree.get_path(Path::new(file_path)).ok()) else {
+    let Some(entry) = tree.and_then(|tree| tree.get_path(&super::paths::native(file_path)).ok())
+    else {
         return MediaSource::Missing;
     };
     if entry.kind() != Some(git2::ObjectType::Blob) {
@@ -213,7 +215,10 @@ fn source_from_oid(repo: &Repository, oid: git2::Oid, limit: u64) -> MediaSource
 }
 
 fn source_from_workdir(repo: &Repository, file_path: &str, limit: u64) -> MediaSource {
-    let Some(path) = repo.workdir().map(|wd| wd.join(file_path)) else {
+    let Some(path) = repo
+        .workdir()
+        .map(|wd| wd.join(super::paths::native(file_path)))
+    else {
         return MediaSource::Missing;
     };
     let Ok(meta) = std::fs::metadata(&path) else {

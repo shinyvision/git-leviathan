@@ -1,7 +1,5 @@
 use std::path::Path;
 
-use super::helpers::{command_dir, process_output_detail};
-use super::process::spawn_git_command;
 use git2::IndexConflict;
 use sha2::{Digest, Sha256};
 
@@ -56,7 +54,7 @@ pub(super) fn load_conflict_resolution(
         .repo
         .workdir()
         .ok_or_else(|| GitError::Other("repository has no working directory".to_string()))?;
-    let full_path = workdir.join(file_path);
+    let full_path = workdir.join(super::paths::native(file_path));
     ensure_regular_file(&full_path)?;
     let content = std::fs::read_to_string(&full_path).map_err(|e| {
         GitError::Other(format!(
@@ -71,7 +69,7 @@ pub(super) fn load_conflict_resolution(
     let attr = service
         .repo
         .get_attr(
-            Path::new(file_path),
+            &super::paths::native(file_path),
             "conflict-marker-size",
             Default::default(),
         )
@@ -138,14 +136,7 @@ pub(super) fn resolve_modify_delete_conflict(
                 _ => "--stage=3",
             };
             // Let Git restore the entry type, executable bit and checkout filters.
-            let output = spawn_git_command(
-                &command_dir(&service.repo)?,
-                &["checkout-index", "--force", stage, "--", file_path],
-                "restore conflicted file",
-            )?;
-            if !output.status.success() {
-                return Err(GitError::Other(process_output_detail(&output)));
-            }
+            working_tree::restore_index_file(service, file_path, Some(stage))?;
         }
     }
 
@@ -162,7 +153,7 @@ pub(super) fn save_conflict_resolution(
         .repo
         .workdir()
         .ok_or_else(|| GitError::Other("repository has no working directory".to_string()))?;
-    let full_path = workdir.join(file_path);
+    let full_path = workdir.join(super::paths::native(file_path));
     if index_conflict_for_path(service, file_path)?.is_none() {
         return Err(GitError::Other(format!(
             "'{file_path}' is no longer conflicted"
@@ -211,7 +202,7 @@ fn conflict_path_matches(conflict: &IndexConflict, file_path: &str) -> bool {
     [&conflict.our, &conflict.their, &conflict.ancestor]
         .into_iter()
         .flatten()
-        .any(|entry| entry.path == file_path.as_bytes())
+        .any(|entry| entry.path.as_slice() == super::paths::bytes(file_path).as_ref())
 }
 
 fn is_modify_delete_conflict(conflict: &IndexConflict) -> bool {
@@ -239,7 +230,7 @@ fn remove_workdir_file(service: &GitService, file_path: &str) -> Result<(), GitE
         .repo
         .workdir()
         .ok_or_else(|| GitError::Other("repository has no working directory".to_string()))?;
-    let full_path = workdir.join(Path::new(file_path));
+    let full_path = workdir.join(super::paths::native(file_path));
     match std::fs::remove_file(&full_path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),

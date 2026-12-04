@@ -113,24 +113,22 @@ pub fn branch_display_rows(labels: &[BranchLabel]) -> Vec<BranchDisplayRow> {
         let Some(upstream_ref) = row_upstreams[local_idx].clone() else {
             continue;
         };
-        let Some((upstream_remote, upstream_short)) = upstream_ref.split_once('/') else {
-            continue;
-        };
         let Some(remote_idx) = rows.iter().position(|row| {
             !row.is_tag
                 && !row.has_local
                 && row.has_remote
-                && row.name == upstream_short
-                && row.remote_name.as_deref() == Some(upstream_remote)
+                && row.remote_name.as_ref().is_some_and(|remote| {
+                    upstream_ref
+                        .strip_prefix(remote)
+                        .and_then(|tail| tail.strip_prefix('/'))
+                        == Some(row.name.as_str())
+                })
         }) else {
             continue;
         };
-        if remote_idx == local_idx {
-            continue;
-        }
+        rows[local_idx].remote_name = rows[remote_idx].remote_name.clone();
+        rows[local_idx].remote_branch_name = Some(rows[remote_idx].name.clone());
         rows[local_idx].has_remote = true;
-        rows[local_idx].remote_name = Some(upstream_remote.to_string());
-        rows[local_idx].remote_branch_name = Some(upstream_short.to_string());
         remove.push(remote_idx);
     }
     remove.sort_unstable();

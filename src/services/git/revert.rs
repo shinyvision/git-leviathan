@@ -21,7 +21,7 @@ pub(super) fn revert_commit(
     commit_hash: &str,
     immediate_commit: bool,
 ) -> Result<RevertStatus, GitError> {
-    if service.repo.state() != git2::RepositoryState::Clean {
+    if super::sequencer::operation_in_progress(&service.repo) {
         return Err(GitError::Other(
             "finish the current repository operation before reverting".to_string(),
         ));
@@ -30,8 +30,7 @@ pub(super) fn revert_commit(
     let oid = git2::Oid::from_str(commit_hash)
         .map_err(|e| GitError::Other(format!("invalid commit hash '{}': {}", commit_hash, e)))?;
     let commit = find_commit_or(&service.repo, oid)?;
-    let message =
-        revert_commit_message(commit.summary().unwrap_or("(no summary)"), &oid.to_string());
+    let message = revert_commit_message(&super::helpers::commit_summary(&commit), &oid.to_string());
     drop(commit);
 
     if !service.repo.head().is_ok_and(|h| h.is_branch()) {
@@ -94,17 +93,14 @@ fn revert_in_place(
     repo_dir: &str,
     commit_hash: &str,
 ) -> Result<RevertStatus, GitError> {
+    let baseline = super::sequencer::InPlaceBaseline::capture(service)?;
     let output = spawn_git_command(repo_dir, &["revert", "--no-commit", commit_hash], "revert")?;
     if output.status.success() {
         return Ok(RevertStatus::Applied);
     }
 
     if index_has_conflicts(&service.repo) || output_mentions_conflict(&output) {
-        super::sequencer::remember(
-            service,
-            "revert",
-            super::sequencer::PausedAction::KeepStaged,
-        )?;
+        baseline.pause(service, "revert")?;
         return Ok(RevertStatus::RevertConflicted);
     }
 
@@ -283,5 +279,56 @@ mod tests {
         assert!(index.has_conflicts());
         let conflicted = fs::read_to_string(temp.path.join("tracked.txt")).unwrap();
         assert!(conflicted.contains("<<<<<<<"));
+    }
+    #[test]
+    fn abort_stage_only_pick_and_revert_preserves_unrelated_staged_and_working_edits() {
+        use crate::core::WorkingTreeOperation;
+        for operation in [
+            WorkingTreeOperation::CherryPick,
+            WorkingTreeOperation::Revert,
+        ] {
+            let (temp, repo) = init_test_repo("in_place_abort");
+            configure_test_signature(&repo);
+            write_file(&temp.path, "notes", "old");
+            commit_all(&repo, "base notes");
+            write_file(&temp.path, "tracked.txt", "changed");
+            let target = commit_all(&repo, "target");
+            write_file(&temp.path, "tracked.txt", "later");
+            let before = commit_all(&repo, "later");
+            let mut service = GitService::open(temp.path_str()).unwrap();
+            write_file(&temp.path, "notes", "staged draft");
+            service.stage_file("notes").unwrap();
+            write_file(&temp.path, "notes", "unstaged draft");
+            if operation == WorkingTreeOperation::CherryPick {
+                service
+                    .cherry_pick_commit(&target.to_string(), false)
+                    .unwrap();
+            } else {
+                service.revert_commit(&target.to_string(), false).unwrap();
+            }
+            drop(service);
+            let mut service = GitService::open(temp.path_str()).unwrap();
+            let dirty = service.load_dirty_snapshot().unwrap();
+            assert_eq!(dirty.operation, operation);
+            assert_eq!(dirty.conflicted_files.len(), 1);
+            service
+                .resume_sequencer(operation, super::super::SequencerAction::Abort)
+                .unwrap();
+            assert_eq!(repo.head().unwrap().target(), Some(before));
+            let dirty = service.load_dirty_snapshot().unwrap();
+            assert_eq!(dirty.operation, WorkingTreeOperation::None);
+            assert!(dirty.conflicted_files.is_empty());
+            assert_eq!(dirty.staged_files.len(), 1);
+            assert_eq!(dirty.unstaged_files.len(), 1);
+            assert_eq!(
+                fs::read(temp.path.join("notes")).unwrap(),
+                b"unstaged draft"
+            );
+            let mut index = repo.index().unwrap();
+            index.read(true).unwrap();
+            let entry = index.get_path(std::path::Path::new("notes"), 0).unwrap();
+            assert_eq!(repo.find_blob(entry.id).unwrap().content(), b"staged draft");
+            assert_eq!(fs::read(temp.path.join("tracked.txt")).unwrap(), b"later");
+        }
     }
 }

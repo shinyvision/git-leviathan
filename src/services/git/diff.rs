@@ -34,7 +34,8 @@ pub(super) fn load_merged_commit_file_diff(
     let oldest_parent_tree = oldest_commit.parent(0).ok().and_then(|p| p.tree().ok());
 
     let mut opts = git2::DiffOptions::new();
-    opts.pathspec(file_path).disable_pathspec_match(true);
+    opts.pathspec(super::paths::bytes(file_path).as_ref())
+        .disable_pathspec_match(true);
 
     let diff = repo
         .diff_tree_to_tree(
@@ -62,7 +63,7 @@ fn content_from_tree(
     let Some(tree) = tree else {
         return super::working_tree_diff::FileContent::missing();
     };
-    let Ok(entry) = tree.get_path(std::path::Path::new(file_path)) else {
+    let Ok(entry) = tree.get_path(&super::paths::native(file_path)) else {
         return super::working_tree_diff::FileContent::missing();
     };
     let Ok(blob) = repo.find_blob(entry.id()) else {
@@ -107,7 +108,7 @@ pub(super) fn load_merged_commit_diff(
                 .new_file()
                 .path()
                 .or_else(|| delta.old_file().path())
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(super::paths::display)
                 .unwrap_or_default();
 
             let kind = match delta.status() {
@@ -219,7 +220,7 @@ impl DiffStats {
             .new_file()
             .path()
             .or_else(|| delta.old_file().path())
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(super::paths::display)
             .unwrap_or_default();
 
         let kind = match delta.status() {

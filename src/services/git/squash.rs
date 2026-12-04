@@ -62,24 +62,19 @@ pub(super) fn squash_commits(
 }
 
 fn format_squash_message(commits: &[git2::Commit]) -> String {
-    let max_lines = 5;
-    if commits.len() <= max_lines {
-        commits
-            .iter()
-            .map(|c| c.summary().unwrap_or("(no summary)"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        let mut lines: Vec<String> = commits[..max_lines]
-            .iter()
-            .map(|c| c.summary().unwrap_or("(no summary)").to_string())
-            .collect();
+    const MAX_LINES: usize = 5;
+    let mut lines: Vec<_> = commits
+        .iter()
+        .take(MAX_LINES)
+        .map(super::helpers::commit_summary)
+        .collect();
+    if commits.len() > MAX_LINES {
         lines.push(format!(
             "Squashed {} more commits",
-            commits.len() - max_lines
+            commits.len() - MAX_LINES
         ));
-        lines.join("\n")
     }
+    lines.join("\n")
 }
 
 #[cfg(test)]
