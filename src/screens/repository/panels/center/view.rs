@@ -622,17 +622,14 @@ pub fn commit_context_menu(
     let commit_hash = &state.commit_hash;
 
     let items: Vec<crate::widgets::context_menu::ContextMenuItem> =
-        if let Some(stash_index) = state.stash_index {
-            let display_name = state
-                .stash_display_name
-                .clone()
-                .unwrap_or_else(|| format!("stash@{{{}}}", stash_index));
+        if let Some(stash) = &state.stash {
+            let display_name = stash.display_name.clone();
             vec![
                 context_menu_item(
                     "Apply stash",
                     Some(Message::repo(RepositoryMessage::Center(
                         CenterAction::StashApplyRequested {
-                            stash_hash: commit_hash.clone(),
+                            stash_key: stash.key.clone(),
                         },
                     ))),
                 ),
@@ -640,7 +637,7 @@ pub fn commit_context_menu(
                     "Pop stash",
                     Some(Message::repo(RepositoryMessage::Center(
                         CenterAction::StashPopRequested {
-                            stash_hash: commit_hash.clone(),
+                            stash_key: stash.key.clone(),
                         },
                     ))),
                 ),
@@ -648,7 +645,7 @@ pub fn commit_context_menu(
                     "Delete stash",
                     Some(Message::repo(RepositoryMessage::Center(
                         CenterAction::StashDeleteRequested {
-                            stash_hash: commit_hash.clone(),
+                            stash_key: stash.key.clone(),
                             display_name,
                         },
                     ))),
@@ -751,7 +748,7 @@ pub fn commit_context_menu_width(
 ) -> f32 {
     use crate::services::{cached_measure_width, FontFamily};
 
-    let mut labels: Vec<String> = if state.stash_index.is_some() {
+    let mut labels: Vec<String> = if state.stash.is_some() {
         vec![
             "Apply stash".into(),
             "Pop stash".into(),

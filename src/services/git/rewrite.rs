@@ -13,6 +13,7 @@ pub(super) struct BranchRewrite<'a> {
     repo: &'a Repository,
     branch: String,
     tip: Oid,
+    replacements: super::helpers::HistoryReplacements,
 }
 
 impl<'a> BranchRewrite<'a> {
@@ -29,11 +30,10 @@ impl<'a> BranchRewrite<'a> {
         let tip = head
             .peel_to_commit()
             .map_err(|e| wrap_git2_error("read branch tip", e))?;
+        let replacements = super::helpers::HistoryReplacements::load(repo)?;
         let mut ancestor = tip.id();
         while ancestor != selected {
-            let commit = repo
-                .find_commit(ancestor)
-                .map_err(|e| wrap_git2_error("read ancestor", e))?;
+            let commit = replacements.commit(repo, ancestor)?;
             if commit.parent_count() == 0 {
                 return Err(GitError::Other(
                     "selected commits must be on the current branch's first-parent chain".into(),
@@ -47,7 +47,23 @@ impl<'a> BranchRewrite<'a> {
             repo,
             branch: branch.into(),
             tip: tip.id(),
+            replacements,
         })
+    }
+
+    pub fn commit(&self, id: Oid) -> Result<git2::Commit<'a>, GitError> {
+        let commit = self.replacements.commit(self.repo, id)?;
+        if commit.parent_count() == 0
+            && commit
+                .raw_header_bytes()
+                .split(|b| *b == b'\n')
+                .any(|line| line.starts_with(b"parent "))
+        {
+            return Err(GitError::Other(
+                "fetch the missing parents before rewriting a shallow boundary commit".into(),
+            ));
+        }
+        Ok(commit)
     }
 
     pub fn finish(
@@ -85,24 +101,32 @@ impl<'a> BranchRewrite<'a> {
         let oldest = rewritten.first().map(|pair| pair.0).unwrap_or(old);
         let mut replacements = HashMap::from([(old, new)]);
         if old != self.tip {
-            let mut walk = self
-                .repo
-                .revwalk()
-                .map_err(|e| wrap_git2_error("walk descendants", e))?;
-            walk.set_sorting(Sort::TOPOLOGICAL | Sort::REVERSE)
-                .and_then(|_| walk.push(self.tip))
-                .and_then(|_| walk.hide(old))
-                .map_err(|e| wrap_git2_error("order descendants", e))?;
+            let order: Box<dyn Iterator<Item = Result<Oid, git2::Error>> + '_> =
+                if self.replacements.is_empty() {
+                    let mut walk = self
+                        .repo
+                        .revwalk()
+                        .map_err(|e| wrap_git2_error("walk descendants", e))?;
+                    walk.set_sorting(Sort::TOPOLOGICAL | Sort::REVERSE)
+                        .and_then(|_| walk.push(self.tip))
+                        .and_then(|_| walk.hide(old))
+                        .map_err(|e| wrap_git2_error("order descendants", e))?;
+                    Box::new(walk)
+                } else {
+                    let ids = super::helpers::native_history_order(
+                        self.repo,
+                        &["--topo-order", "--reverse"],
+                        &[self.tip.to_string(), format!("^{old}")],
+                    )?;
+                    Box::new(ids.into_iter().map(Ok))
+                };
             let odb = self
                 .repo
                 .odb()
                 .map_err(|e| wrap_git2_error("open object database", e))?;
-            for id in walk {
+            for id in order {
                 let id = id.map_err(|e| wrap_git2_error("walk descendant", e))?;
-                let commit = self
-                    .repo
-                    .find_commit(id)
-                    .map_err(|e| wrap_git2_error("read descendant", e))?;
+                let commit = self.commit(id)?;
                 if !commit
                     .parent_ids()
                     .any(|parent| replacements.contains_key(&parent))
@@ -110,7 +134,7 @@ impl<'a> BranchRewrite<'a> {
                     continue;
                 }
                 let object = odb
-                    .read(id)
+                    .read(commit.id())
                     .map_err(|e| wrap_git2_error("read commit data", e))?;
                 let bytes = replace_parents(object.data(), &replacements)?;
                 let replacement = odb
@@ -124,13 +148,22 @@ impl<'a> BranchRewrite<'a> {
         let new_tip = replacements[&self.tip];
         // A merged side branch may fork halfway through a squash range.
         // Removing its fork point would change what the side commits do.
-        if oldest != old
-            && self
-                .repo
-                .graph_descendant_of(new_tip, oldest)
-                .map_err(|e| wrap_git2_error("check squash merge ancestry", e))?
-        {
-            return Err(GitError::Other("cannot squash across the fork point of a merged branch; select a range on one side of the fork".into()));
+        if oldest != old {
+            let check = super::process::spawn_git_command(
+                &super::helpers::command_dir(self.repo)?,
+                &[
+                    "merge-base",
+                    "--is-ancestor",
+                    &oldest.to_string(),
+                    &new_tip.to_string(),
+                ],
+                "check squash merge ancestry",
+            )?;
+            match check.status.code() {
+                Some(1) => {},
+                Some(0) => return Err(GitError::Other("cannot squash across the fork point of a merged branch; select a range on one side of the fork".into())),
+                _ => return Err(GitError::Other(super::helpers::process_output_detail(&check))),
+            }
         }
         let mut tx = self
             .repo
@@ -145,6 +178,7 @@ impl<'a> BranchRewrite<'a> {
             .map_err(|e| wrap_git2_error("verify branch", e))?;
         if head.name() != Some(&self.branch)
             || head.target() != Some(self.tip)
+            || self.replacements != super::helpers::HistoryReplacements::load(self.repo)?
             || super::sequencer::operation_in_progress(self.repo)
         {
             return Err(GitError::Other(

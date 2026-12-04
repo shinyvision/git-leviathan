@@ -67,6 +67,8 @@ pub struct SidebarSection {
 #[derive(Debug, Clone)]
 pub struct SidebarStash {
     pub stash_index: usize,
+    /// Identity of this specific entry in the shared stash reflog.
+    pub key: String,
     pub hash: String,
     pub display_name: String,
 }

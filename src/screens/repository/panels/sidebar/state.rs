@@ -133,7 +133,7 @@ pub enum SidebarAction {
         remote_ref: Option<String>,
     },
     StashPressed {
-        hash: String,
+        key: String,
     },
     WorktreeEntryPressed {
         path: std::path::PathBuf,

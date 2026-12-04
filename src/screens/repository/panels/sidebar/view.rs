@@ -452,9 +452,9 @@ fn stash_tree_item(stash: &SidebarStash, sidebar_width: f32) -> Element<'_, Mess
         ..Default::default()
     });
 
-    let hash = stash.hash.clone();
+    let key = stash.key.clone();
     MouseArea::new(interactive)
-        .on_press(sidebar_msg(SidebarAction::StashPressed { hash }))
+        .on_press(sidebar_msg(SidebarAction::StashPressed { key }))
         .into()
 }
 

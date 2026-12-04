@@ -7,13 +7,13 @@ use super::dialog::model::{
 
 pub(crate) const DIALOG_ID: &str = "native.stash_delete";
 const OWNER_ID: &str = "stash_delete";
-const DATA_STASH_HASH: &str = "stash_hash";
+const DATA_STASH_KEY: &str = "stash_key";
 pub(crate) const CONFIRM_BUTTON_ID: &str = "confirm";
 pub(crate) const CANCEL_BUTTON_ID: &str = "cancel";
 
 #[derive(Debug, Clone)]
 pub(crate) struct State {
-    pub stash_hash: String,
+    pub stash_key: String,
     pub display_name: String,
 }
 
@@ -29,8 +29,8 @@ pub(crate) fn dialog(state: State) -> Dialog {
             ),
         },
         data: vec![DialogData {
-            id: DATA_STASH_HASH.into(),
-            value: state.stash_hash,
+            id: DATA_STASH_KEY.into(),
+            value: state.stash_key,
         }],
         controls: Vec::new(),
         buttons: vec![
@@ -60,9 +60,9 @@ pub(crate) fn is_dialog(dialog: &Dialog) -> bool {
     dialog.id.0 == DIALOG_ID && dialog.owner.is_native(OWNER_ID)
 }
 
-pub(crate) fn stash_hash(dialog: &Dialog) -> Option<String> {
+pub(crate) fn stash_key(dialog: &Dialog) -> Option<String> {
     if !is_dialog(dialog) {
         return None;
     }
-    dialog.data_value(DATA_STASH_HASH).map(str::to_owned)
+    dialog.data_value(DATA_STASH_KEY).map(str::to_owned)
 }

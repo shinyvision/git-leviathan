@@ -410,7 +410,7 @@ fn force_push_confirm_button_starts_native_force_push() {
 fn migrated_simple_confirmations_open_as_toolbar_dialogs() {
     let dialogs = vec![
         stash_delete::dialog(stash_delete::State {
-            stash_hash: "abc123".into(),
+            stash_key: "abc123".into(),
             display_name: "WIP".into(),
         }),
         delete_tag::dialog(delete_tag::State {
@@ -446,7 +446,7 @@ fn migrated_simple_confirmations_open_as_toolbar_dialogs() {
 fn migrated_simple_confirmation_escape_routes_to_cancel_button() {
     let dialogs = vec![
         stash_delete::dialog(stash_delete::State {
-            stash_hash: "abc123".into(),
+            stash_key: "abc123".into(),
             display_name: "WIP".into(),
         }),
         delete_tag::dialog(delete_tag::State {
@@ -497,13 +497,13 @@ fn migrated_simple_confirmation_escape_routes_to_cancel_button() {
 fn stash_delete_confirm_button_starts_native_drop_stash() {
     let mut m = OverlayManager::new();
     m.open_toolbar_dialog(stash_delete::dialog(stash_delete::State {
-        stash_hash: "abc123".into(),
+        stash_key: "abc123".into(),
         display_name: "WIP".into(),
     }));
     let mut operations = OperationCoordinator::new();
     // The selected stash can move while confirmation is open.
     assert_eq!(
-        stash_delete::stash_hash(m.toolbar_dialog.as_ref().unwrap()).as_deref(),
+        stash_delete::stash_key(m.toolbar_dialog.as_ref().unwrap()).as_deref(),
         Some("abc123")
     );
     let dispatch = m.dispatch(
@@ -787,7 +787,7 @@ fn is_text_input_active_false_for_confirmation_only_dialogs() {
 
     m = OverlayManager::new();
     m.open_toolbar_dialog(stash_delete::dialog(stash_delete::State {
-        stash_hash: "abc123".into(),
+        stash_key: "abc123".into(),
         display_name: "WIP".into(),
     }));
     assert!(!m.is_text_input_active());
@@ -1007,7 +1007,7 @@ fn is_animating_true_when_toolbar_slide_offset_positive() {
     assert!(!m.is_animating());
     let mut m = OverlayManager::new();
     m.open_toolbar_dialog(stash_delete::dialog(stash_delete::State {
-        stash_hash: "abc123".into(),
+        stash_key: "abc123".into(),
         display_name: "WIP".into(),
     }));
     assert!(m.is_animating());
@@ -1017,7 +1017,7 @@ fn is_animating_true_when_toolbar_slide_offset_positive() {
 fn tick_animation_decays_toolbar_slide_offset_toward_zero() {
     let mut m = OverlayManager::new();
     m.open_toolbar_dialog(stash_delete::dialog(stash_delete::State {
-        stash_hash: "abc123".into(),
+        stash_key: "abc123".into(),
         display_name: "WIP".into(),
     }));
     // toolbar_slide_offset was OVERLAY_ENTER_OFFSET after open.
@@ -1031,7 +1031,7 @@ fn tick_animation_decays_toolbar_slide_offset_toward_zero() {
 fn tick_animation_clamps_to_zero_on_large_delta() {
     let mut m = OverlayManager::new();
     m.open_toolbar_dialog(stash_delete::dialog(stash_delete::State {
-        stash_hash: "abc123".into(),
+        stash_key: "abc123".into(),
         display_name: "WIP".into(),
     }));
     m.tick_animation(1000.0);

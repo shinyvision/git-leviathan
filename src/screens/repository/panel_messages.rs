@@ -105,16 +105,16 @@ pub enum CenterAction {
     },
     StashCreateRequested,
     StashApplyRequested {
-        stash_hash: String,
+        stash_key: String,
     },
     StashPopRequested {
-        stash_hash: String,
+        stash_key: String,
     },
     StashPopByIndex {
         stash_index: usize,
     },
     StashDeleteRequested {
-        stash_hash: String,
+        stash_key: String,
         display_name: String,
     },
     CreateBranchHereRequested {

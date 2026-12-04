@@ -677,17 +677,17 @@ impl StashOps for GitRepositoryGateway {
         })
     }
 
-    fn apply_stash(&self, hash: &str) -> Result<StashApplyOutcome, GitError> {
-        self.with_service(|service| service.apply_stash(hash))
+    fn apply_stash(&self, key: &str) -> Result<StashApplyOutcome, GitError> {
+        self.with_service(|service| service.apply_stash(key))
     }
 
-    fn pop_stash(&self, hash: &str) -> Result<StashApplyOutcome, GitError> {
-        self.with_service(|service| service.pop_stash(hash))
+    fn pop_stash(&self, key: &str) -> Result<StashApplyOutcome, GitError> {
+        self.with_service(|service| service.pop_stash(key))
     }
 
-    fn drop_stash(&self, hash: &str) -> Result<RepoSnapshot, GitError> {
+    fn drop_stash(&self, key: &str) -> Result<RepoSnapshot, GitError> {
         self.with_service(|service| {
-            service.drop_stash(hash)?;
+            service.drop_stash(key)?;
             Ok(service.load_repo(COMMIT_LOAD_LIMIT))
         })
     }

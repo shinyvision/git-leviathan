@@ -10,7 +10,7 @@ pub(super) fn load_stashes(service: &GitService) -> Vec<StashSnapshot> {
     };
 
     let mut stashes = Vec::with_capacity(reflog.len());
-    for (idx, entry) in reflog.iter().enumerate() {
+    for (idx, (entry, key)) in reflog.iter().zip(stash_entry_keys(&reflog)).enumerate() {
         let oid = entry.id_new();
         if oid.is_zero() {
             continue;
@@ -32,11 +32,13 @@ pub(super) fn load_stashes(service: &GitService) -> Vec<StashSnapshot> {
 
         stashes.push(StashSnapshot {
             stash_index: idx,
+            key,
             hash: oid.to_string(),
             parent_hash,
             index_hash,
             message,
-            author_name: author.name().unwrap_or("Unknown").to_string(),
+            author_name: super::helpers::decode_commit_text(&commit, author.name_bytes())
+                .into_owned(),
             authored_at: author.when().seconds(),
             authored_offset_minutes: author.when().offset_minutes(),
         });
@@ -53,11 +55,58 @@ pub(super) enum StashApplyStatus {
 
 const STASH_REF: &str = "refs/stash";
 
-fn stash_index(reflog: &git2::Reflog, hash: &str) -> Result<usize, GitError> {
-    reflog
-        .iter()
-        .position(|entry| entry.id_new().to_string() == hash)
-        .ok_or_else(|| GitError::StashFailed(format!("stash {hash} no longer exists")))
+// A reflog can contain the same commit several times, with different
+// messages or identities. id_old is deliberately omitted: Git rewrites that
+// link when an adjacent entry is dropped. For byte-identical entries retain
+// their order and reject a stale selection if the number of copies changes.
+fn stash_entry_keys(log: &git2::Reflog) -> Vec<String> {
+    use sha2::{Digest, Sha256};
+    let mut keys = Vec::with_capacity(log.len());
+    let mut counts = std::collections::HashMap::new();
+    for entry in log.iter() {
+        let sig = entry.committer();
+        let mut digest = Sha256::new();
+        for field in [
+            sig.name_bytes(),
+            sig.email_bytes(),
+            entry.message_bytes().unwrap_or_default(),
+        ] {
+            digest.update(field);
+            digest.update([0]);
+        }
+        digest.update(sig.when().seconds().to_le_bytes());
+        digest.update(sig.when().offset_minutes().to_le_bytes());
+        let key = format!("{}/{:x}", entry.id_new(), digest.finalize());
+        let occurrence = counts.entry(key.clone()).or_insert(0usize);
+        keys.push((key, *occurrence));
+        *occurrence += 1;
+    }
+    keys.into_iter()
+        .map(|(key, occurrence)| format!("{key}/{occurrence}/{}", counts[&key]))
+        .collect()
+}
+
+fn stash_index(reflog: &git2::Reflog, key: &str) -> Result<usize, GitError> {
+    // Explicit object IDs are supported for callers with a single matching entry.
+    if let Ok(oid) = git2::Oid::from_str(key) {
+        let mut matches = reflog
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.id_new() == oid);
+        if let Some((index, _)) = matches.next() {
+            if matches.next().is_none() {
+                return Ok(index);
+            }
+            return Err(GitError::StashFailed(
+                "multiple stash entries refer to this commit; select the desired entry".into(),
+            ));
+        }
+    } else if let Some(index) = stash_entry_keys(reflog).iter().position(|k| k == key) {
+        return Ok(index);
+    }
+    Err(GitError::StashFailed(
+        "the selected stash entry no longer exists or has changed".into(),
+    ))
 }
 
 pub(super) fn create_stash(service: &GitService, message: Option<&str>) -> Result<(), GitError> {
@@ -83,14 +132,15 @@ pub(super) fn create_stash(service: &GitService, message: Option<&str>) -> Resul
     }
 }
 
-pub(super) fn apply_stash(service: &GitService, hash: &str) -> Result<StashApplyStatus, GitError> {
+pub(super) fn apply_stash(service: &GitService, key: &str) -> Result<StashApplyStatus, GitError> {
     let reflog = service
         .repo
         .reflog(STASH_REF)
         .map_err(|e| wrap_git2_error("read stash list", e))?;
-    stash_index(&reflog, hash)?;
+    let index = stash_index(&reflog, key)?;
+    let oid = reflog.get(index).unwrap().id_new().to_string();
     let dir = command_dir(&service.repo)?;
-    let output = spawn_git_command(&dir, &["stash", "apply", hash], "stash apply")?;
+    let output = spawn_git_command(&dir, &["stash", "apply", &oid], "stash apply")?;
     if output.status.success() {
         Ok(StashApplyStatus::Applied)
     } else if index_has_conflicts(&service.repo) {
@@ -100,19 +150,19 @@ pub(super) fn apply_stash(service: &GitService, hash: &str) -> Result<StashApply
     }
 }
 
-pub(super) fn pop_stash(service: &GitService, hash: &str) -> Result<StashApplyStatus, GitError> {
-    let outcome = apply_stash(service, hash)?;
+pub(super) fn pop_stash(service: &GitService, key: &str) -> Result<StashApplyStatus, GitError> {
+    let outcome = apply_stash(service, key)?;
     if matches!(outcome, StashApplyStatus::Applied) {
-        drop_stash(service, hash).map_err(|e| {
+        drop_stash(service, key).map_err(|e| {
             GitError::StashFailed(format!(
-                "changes from {hash} were applied, but removing the stash entry failed: {e}"
+                "the selected changes were applied, but removing the stash entry failed: {e}"
             ))
         })?;
     }
     Ok(outcome)
 }
 
-pub(super) fn drop_stash(service: &GitService, hash: &str) -> Result<(), GitError> {
+pub(super) fn drop_stash(service: &GitService, key: &str) -> Result<(), GitError> {
     // All worktrees share the stash stack. Resolve its index while holding
     // the same ref lock that Git needs to push or remove another entry.
     let mut tx = service
@@ -125,7 +175,7 @@ pub(super) fn drop_stash(service: &GitService, hash: &str) -> Result<(), GitErro
         .repo
         .reflog(STASH_REF)
         .map_err(|e| wrap_git2_error("read stash list", e))?;
-    let index = stash_index(&log, hash)?;
+    let index = stash_index(&log, key)?;
     log.remove(index, true)
         .map_err(|e| wrap_git2_error("remove stash entry", e))?;
     let tip = log.get(0).map(|entry| entry.id_new());
@@ -146,6 +196,43 @@ pub(super) fn drop_stash(service: &GitService, hash: &str) -> Result<(), GitErro
 mod tests {
     use super::*;
     use crate::services::test_support::{commit_all, init_test_repo, write_file};
+
+    #[test]
+    fn duplicate_stash_records_remain_distinct_after_indices_move() {
+        let (temp, repo) = init_test_repo("duplicate_stash_records");
+        crate::services::test_support::configure_test_signature(&repo);
+        let service = GitService::open(temp.path_str()).unwrap();
+        write_file(&temp.path, "tracked.txt", "first draft");
+        create_stash(&service, Some("original")).unwrap();
+        let original = load_stashes(&service).remove(0);
+        write_file(&temp.path, "tracked.txt", "second draft");
+        create_stash(&service, Some("second")).unwrap();
+        let out = spawn_git_command(
+            temp.path_str(),
+            &["stash", "store", "-m", "another record", &original.hash],
+            "store stash copy",
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert!(drop_stash(&service, &original.hash).is_err());
+        let loaded = crate::services::presenter::projection::project_loaded(service.load_repo(10));
+        let labels: Vec<_> = loaded
+            .projection
+            .commits
+            .iter()
+            .filter(|row| row.hash == original.hash)
+            .map(|row| row.short_hash.as_str())
+            .collect();
+        assert_eq!(labels, ["stash@{0}", "stash@{2}"]);
+        write_file(&temp.path, "tracked.txt", "fourth draft");
+        create_stash(&service, Some("fourth")).unwrap();
+        drop_stash(&service, &original.key).unwrap();
+        let entries = load_stashes(&service);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[1].message, "another record");
+        assert_eq!(entries[1].hash, original.hash);
+        assert!(drop_stash(&service, &original.key).is_err());
+    }
 
     /// Dropping by the stash's stable commit hash must remove that exact stash
     /// even after later stashes shift the reflog indices. Regression: the old

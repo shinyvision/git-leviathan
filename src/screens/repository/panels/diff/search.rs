@@ -337,6 +337,7 @@ impl DiffPanel {
             widget.query(),
             widget.current_match_index(),
             widget.matches().len(),
+            false,
             |msg| {
                 Message::repo(super::super::super::RepositoryMessage::DiffPanel(
                     DiffPanelAction::TextSearch(msg),
@@ -398,6 +399,7 @@ impl DiffPanel {
                     query.as_str(),
                     current_idx,
                     total,
+                    false,
                     |msg| {
                         Message::repo(super::super::super::RepositoryMessage::DiffPanel(
                             DiffPanelAction::TextSearch(msg),

@@ -142,6 +142,10 @@ impl<M: Clone> SearchWidget<M> {
         };
     }
 
+    pub fn select_match(&mut self, position: usize) {
+        self.current_match = (position < self.matches.len()).then_some(position);
+    }
+
     pub fn clear_matches(&mut self) {
         self.matches.clear();
         self.current_match = None;
@@ -196,6 +200,7 @@ pub fn search_bar_view<'a, Msg: Clone + 'a>(
     query: &str,
     current_idx: Option<usize>,
     total: usize,
+    has_more: bool,
     on_message: impl Fn(SearchWidgetMessage) -> Msg + Clone + 'a,
 ) -> Element<'a, Msg> {
     let magnifier =
@@ -212,7 +217,7 @@ pub fn search_bar_view<'a, Msg: Clone + 'a>(
         .width(Length::Fill)
         .style(bar_input_style);
 
-    let counter = text(results_label(current_idx, total))
+    let counter = text(results_label(current_idx, total, has_more))
         .size(theme::FONT_SM)
         .style(|_: &Theme| text::Style {
             color: Some(Color::WHITE),
@@ -258,16 +263,6 @@ pub fn search_bar_view<'a, Msg: Clone + 'a>(
                 radius: 6.0.into(),
                 ..Default::default()
             },
-            shadow: iced::Shadow {
-                color: Color {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.35,
-                },
-                offset: iced::Vector::new(0.0, 2.0),
-                blur_radius: 8.0,
-            },
             ..Default::default()
         });
 
@@ -309,12 +304,15 @@ pub fn overlay<'a, Msg: Clone + 'a>(
         .into()
 }
 
-fn results_label(current_idx: Option<usize>, total: usize) -> String {
+fn results_label(current_idx: Option<usize>, total: usize, has_more: bool) -> String {
+    if has_more && total == 0 {
+        return "0 loaded".into();
+    }
     if total == 0 {
         return "0 results".to_string();
     }
     let pos = current_idx.map(|i| i + 1).unwrap_or(1);
-    format!("{} of {}", pos, total)
+    format!("{pos} of {total}{}", if has_more { "+" } else { "" })
 }
 
 fn bar_input_style(_: &Theme, status: text_input::Status) -> text_input::Style {

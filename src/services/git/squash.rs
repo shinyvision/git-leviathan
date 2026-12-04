@@ -11,18 +11,18 @@ pub(super) fn squash_commits(
         return Err(GitError::Other("need at least 2 commits to squash".into()));
     }
     let repo = &service.repo;
-    let commits = hashes
+    let ids = hashes
         .iter()
-        .map(|hash| {
-            let oid =
-                git2::Oid::from_str(hash).map_err(|e| wrap_git2_error("parse commit id", e))?;
-            find_commit_or(repo, oid)
-        })
+        .map(|h| git2::Oid::from_str(h).map_err(|e| wrap_git2_error("parse commit id", e)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let rewrite = BranchRewrite::start(repo, ids[0])?;
+    let commits = ids
+        .iter()
+        .map(|id| rewrite.commit(*id))
         .collect::<Result<Vec<_>, _>>()?;
     let newest = &commits[0];
-    let rewrite = BranchRewrite::start(repo, newest.id())?;
-    for pair in commits.windows(2) {
-        if pair[0].parent_id(0).ok() != Some(pair[1].id()) {
+    for (commit, previous) in commits.iter().zip(ids.iter().skip(1)) {
+        if commit.parent_id(0).ok() != Some(*previous) {
             return Err(GitError::Other(
                 "select contiguous commits on the current branch".into(),
             ));
@@ -30,7 +30,7 @@ pub(super) fn squash_commits(
     }
 
     // Retain external parents in first-parent order if the range includes merges.
-    let selected: std::collections::HashSet<_> = commits.iter().map(|c| c.id()).collect();
+    let selected: std::collections::HashSet<_> = ids.iter().copied().collect();
     let mut parents = Vec::new();
     for commit in commits.iter().rev() {
         for parent in commit.parent_ids() {
@@ -57,8 +57,8 @@ pub(super) fn squash_commits(
             &parents.iter().collect::<Vec<_>>(),
         )
         .map_err(|e| wrap_git2_error("create squash commit", e))?;
-    let rewritten = commits.iter().rev().map(|c| (c.id(), squashed)).collect();
-    rewrite.finish(newest.id(), squashed, rewritten, "squash")
+    let rewritten = ids.iter().rev().map(|id| (*id, squashed)).collect();
+    rewrite.finish(ids[0], squashed, rewritten, "squash")
 }
 
 fn format_squash_message(commits: &[git2::Commit]) -> String {

@@ -5,7 +5,13 @@ use git2::{Branch, BranchType, Commit, ErrorClass, ErrorCode, Oid, Reference, Re
 use std::process::Output;
 
 pub(super) fn commit_message_text<'a>(commit: &'a git2::Commit<'_>) -> std::borrow::Cow<'a, str> {
-    let bytes = commit.message_bytes();
+    decode_commit_text(commit, commit.message_bytes())
+}
+
+pub(super) fn decode_commit_text<'a>(
+    commit: &git2::Commit<'_>,
+    bytes: &'a [u8],
+) -> std::borrow::Cow<'a, str> {
     if let Some(encoding) = commit
         .message_encoding()
         .and_then(|name| encoding_rs::Encoding::for_label(name.as_bytes()))
@@ -34,6 +40,121 @@ pub(super) fn commit_summary(commit: &git2::Commit<'_>) -> String {
     } else {
         summary
     }
+}
+
+/// libgit2 reads the original objects. Git history can replace a commit and
+/// its parents without changing any branch refs.
+#[derive(Default, PartialEq)]
+pub(super) struct HistoryReplacements(std::collections::HashMap<Oid, Oid>);
+
+impl HistoryReplacements {
+    pub fn load(repo: &Repository) -> Result<Self, GitError> {
+        let mut map = std::collections::HashMap::new();
+        if std::env::var_os("GIT_NO_REPLACE_OBJECTS").is_some()
+            || repo
+                .config()
+                .ok()
+                .and_then(|c| c.get_bool("core.useReplaceRefs").ok())
+                == Some(false)
+        {
+            return Ok(Self(map));
+        }
+        let base = std::env::var("GIT_REPLACE_REF_BASE").unwrap_or_else(|_| "refs/replace/".into());
+        let refs = repo
+            .references_glob(&format!("{base}*"))
+            .map_err(|e| wrap_git2_error("read replacement refs", e))?;
+        for entry in refs {
+            let entry = entry.map_err(|e| wrap_git2_error("read replacement ref", e))?;
+            if let Some(old) = entry
+                .name()
+                .and_then(|n| n.strip_prefix(&base))
+                .and_then(|n| Oid::from_str(n).ok())
+            {
+                let target = entry
+                    .resolve()
+                    .map_err(|e| wrap_git2_error("resolve replacement ref", e))?;
+                if let Some(new) = target.target() {
+                    map.insert(old, new);
+                }
+            }
+        }
+        Ok(Self(map))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn commit<'a>(&self, repo: &'a Repository, mut oid: Oid) -> Result<Commit<'a>, GitError> {
+        for _ in 0..=self.0.len() {
+            match self.0.get(&oid) {
+                Some(new) => oid = *new,
+                None => return find_commit_or(repo, oid),
+            }
+        }
+        Err(GitError::Other("cyclic commit replacement".into()))
+    }
+
+    pub fn parent_tree<'a>(
+        &self,
+        repo: &'a Repository,
+        commit: &Commit,
+        index: usize,
+    ) -> Result<Option<git2::Tree<'a>>, GitError> {
+        if index >= commit.parent_count() {
+            return Ok(None);
+        }
+        let oid = commit
+            .parent_id(index)
+            .map_err(|e| wrap_git2_error("read parent id", e))?;
+        self.commit(repo, oid)?
+            .tree()
+            .map(Some)
+            .map_err(|e| wrap_git2_error("read parent tree", e))
+    }
+}
+
+pub(super) fn head_tree(repo: &Repository) -> Result<Option<git2::Tree<'_>>, GitError> {
+    let head = match repo.head() {
+        Ok(head) => head,
+        Err(e) if matches!(e.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => {
+            return Ok(None)
+        }
+        Err(e) => return Err(wrap_git2_error("read HEAD", e)),
+    };
+    let id = head
+        .peel_to_commit()
+        .map_err(|e| wrap_git2_error("resolve HEAD", e))?
+        .id();
+    HistoryReplacements::load(repo)?
+        .commit(repo, id)?
+        .tree()
+        .map(Some)
+        .map_err(|e| wrap_git2_error("read HEAD tree", e))
+}
+
+pub(super) fn native_history_order(
+    repo: &Repository,
+    options: &[&str],
+    roots: &[String],
+) -> Result<Vec<Oid>, GitError> {
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut git = std::process::Command::new("git");
+    git.current_dir(command_dir(repo)?)
+        .arg("rev-list")
+        .args(options)
+        .arg("--stdin");
+    let output =
+        super::process::spawn_program(git, roots.join("\n").as_bytes(), "walk replaced history")?;
+    if !output.status.success() {
+        return Err(GitError::Other(process_output_detail(&output)));
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|hash| Oid::from_str(hash).map_err(|e| wrap_git2_error("read commit id", e)))
+        .collect()
 }
 
 /// Classify a `git2::Error` into the narrowest `GitError` variant from its

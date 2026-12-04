@@ -75,8 +75,7 @@ pub(in crate::screens::repository) struct CommitContextMenuState {
     pub(in crate::screens::repository) commit_idx: usize,
     pub(in crate::screens::repository) commit_hash: String,
     pub(in crate::screens::repository) position: Point,
-    pub(in crate::screens::repository) stash_index: Option<usize>,
-    pub(in crate::screens::repository) stash_display_name: Option<String>,
+    pub(in crate::screens::repository) stash: Option<crate::view_model::SidebarStash>,
     pub(in crate::screens::repository) selected_indices: Vec<usize>,
     pub(in crate::screens::repository) selected_hashes: Vec<String>,
 }

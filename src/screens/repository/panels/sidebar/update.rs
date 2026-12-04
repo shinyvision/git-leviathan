@@ -22,7 +22,7 @@ pub(in crate::screens::repository) fn try_resolve_pending_focus(
 ) -> Option<Task<Message>> {
     let focus = ctx.data.pending_focus.clone()?;
     let idx = match &focus {
-        PendingFocus::Stash { hash } => ctx.data.commit_index_for_hash(hash),
+        PendingFocus::Stash { key } => ctx.data.stash_commit_index(key),
         PendingFocus::Commit { hash } => ctx.data.commit_index_for_hash(hash),
     };
     if let Some(idx) = idx {
@@ -268,8 +268,8 @@ pub(super) fn update(
                 });
             Task::none()
         }
-        SidebarAction::StashPressed { hash } => {
-            ctx.data.pending_focus = Some(PendingFocus::Stash { hash });
+        SidebarAction::StashPressed { key } => {
+            ctx.data.pending_focus = Some(PendingFocus::Stash { key });
             try_resolve_pending_focus(ctx, repository_panel).unwrap_or(Task::none())
         }
         SidebarAction::WorktreeEntryPressed { path } => {

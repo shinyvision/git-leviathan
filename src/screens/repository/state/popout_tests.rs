@@ -45,8 +45,7 @@ fn commit_context_menu_state() -> CommitContextMenuState {
         commit_idx: 5,
         commit_hash: "abc123".to_string(),
         position: Point::ORIGIN,
-        stash_index: None,
-        stash_display_name: None,
+        stash: None,
         selected_indices: vec![5],
         selected_hashes: vec!["abc123".to_string()],
     }

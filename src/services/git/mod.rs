@@ -487,8 +487,8 @@ impl GitService {
         stashes::create_stash(self, message)
     }
 
-    pub fn apply_stash(&mut self, hash: &str) -> Result<StashApplyOutcome, GitError> {
-        let status = stashes::apply_stash(self, hash)?;
+    pub fn apply_stash(&mut self, key: &str) -> Result<StashApplyOutcome, GitError> {
+        let status = stashes::apply_stash(self, key)?;
         let snapshot = self.load_repo(COMMIT_LOAD_LIMIT);
         Ok(match status {
             stashes::StashApplyStatus::Applied => StashApplyOutcome::Applied(snapshot),
@@ -496,8 +496,8 @@ impl GitService {
         })
     }
 
-    pub fn pop_stash(&mut self, hash: &str) -> Result<StashApplyOutcome, GitError> {
-        let status = stashes::pop_stash(self, hash)?;
+    pub fn pop_stash(&mut self, key: &str) -> Result<StashApplyOutcome, GitError> {
+        let status = stashes::pop_stash(self, key)?;
         let snapshot = self.load_repo(COMMIT_LOAD_LIMIT);
         Ok(match status {
             stashes::StashApplyStatus::Applied => StashApplyOutcome::Applied(snapshot),
@@ -505,8 +505,8 @@ impl GitService {
         })
     }
 
-    pub fn drop_stash(&mut self, hash: &str) -> Result<(), GitError> {
-        stashes::drop_stash(self, hash)
+    pub fn drop_stash(&mut self, key: &str) -> Result<(), GitError> {
+        stashes::drop_stash(self, key)
     }
 
     pub(crate) fn current_branch_name(&self) -> Option<String> {

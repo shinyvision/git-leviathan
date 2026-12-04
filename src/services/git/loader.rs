@@ -29,7 +29,9 @@ struct CommonSnapshot {
 fn load_common(service: &GitService, commit_limit: usize) -> CommonSnapshot {
     let refs = load_refs(service);
     let stashes = load_stashes(service);
-    let (commits, has_more_commits) = load_commits(service, &refs, &stashes, commit_limit);
+    let worktrees = super::worktrees::list_worktrees(service).unwrap_or_default();
+    let (commits, has_more_commits) =
+        load_commits(service, &refs, &stashes, &worktrees, commit_limit);
     let current_branch = service.current_branch_name();
     let remote_names = load_remote_names(service);
     let default_remote_name = pick_default_remote(&remote_names);
@@ -39,7 +41,7 @@ fn load_common(service: &GitService, commit_limit: usize) -> CommonSnapshot {
     // (hundreds of ms on a repo with dozens of branches) and re-paying it on
     // every scroll-driven "load more commits". See `can_fast_forward_current_to`.
     let fast_forward_candidates = HashSet::new();
-    let worktrees = super::worktrees::list_worktrees(service).unwrap_or_default();
+
     let active_worktree_path = service
         .repo
         .workdir()
@@ -151,42 +153,45 @@ fn load_commits(
     service: &GitService,
     refs: &[crate::services::RepoRef],
     stashes: &[StashSnapshot],
+    worktrees: &[crate::core::WorktreeInfo],
     commit_limit: usize,
 ) -> (Vec<CommitSnapshot>, bool) {
-    let mut revwalk = match service.repo.revwalk() {
-        Ok(revwalk) => revwalk,
-        Err(_) => return (vec![], false),
-    };
-    let _ = revwalk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME);
-
-    // Stashes keep their original bases after branch rewrites and deletions.
-    // The presenter inserts each stash above its base when that page is loaded.
-    for hash in refs
+    let mut roots: Vec<_> = refs
         .iter()
-        .map(|r| &r.target_hash)
-        .chain(stashes.iter().map(|s| &s.parent_hash))
-    {
-        let Ok(oid) = git2::Oid::from_str(hash) else {
-            continue;
+        .map(|r| r.target_hash.clone())
+        .chain(stashes.iter().map(|s| s.parent_hash.clone()))
+        .chain(worktrees.iter().map(|w| w.head_hash.clone()))
+        .filter(|s| git2::Oid::from_str(s).is_ok())
+        .collect();
+    if let Some(head) = head_hash(service) {
+        roots.push(head);
+    }
+    let replacements = super::helpers::HistoryReplacements::load(&service.repo).unwrap_or_default();
+    let order: Box<dyn Iterator<Item = git2::Oid> + '_> = if replacements.is_empty() {
+        let Ok(mut walk) = service.repo.revwalk() else {
+            return (vec![], false);
         };
-        let _ = revwalk.push(oid);
-    }
-
-    if let Ok(head) = service.repo.head() {
-        if let Some(oid) = head.target() {
-            let _ = revwalk.push(oid);
+        let _ = walk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME);
+        for id in &roots {
+            if let Ok(oid) = git2::Oid::from_str(id) {
+                let _ = walk.push(oid);
+            }
         }
-    }
-
+        Box::new(walk.filter_map(Result::ok))
+    } else {
+        let count = format!("--max-count={}", commit_limit.saturating_add(1));
+        let Ok(ids) =
+            super::helpers::native_history_order(&service.repo, &["--topo-order", &count], &roots)
+        else {
+            return (vec![], false);
+        };
+        Box::new(ids.into_iter())
+    };
     let mut commits = Vec::with_capacity(commit_limit);
     let mut has_more_commits = false;
 
-    for oid_result in revwalk {
-        let oid = match oid_result {
-            Ok(oid) => oid,
-            Err(_) => continue,
-        };
-        let commit = match service.repo.find_commit(oid) {
+    for oid in order {
+        let commit = match replacements.commit(&service.repo, oid) {
             Ok(commit) => commit,
             Err(_) => continue,
         };
@@ -202,7 +207,8 @@ fn load_commits(
             message: super::helpers::commit_message_text(&commit)
                 .trim_end()
                 .to_owned(),
-            author_name: author.name().unwrap_or("Unknown").to_string(),
+            author_name: super::helpers::decode_commit_text(&commit, author.name_bytes())
+                .into_owned(),
             authored_at: author.when().seconds(),
             authored_offset_minutes: author.when().offset_minutes(),
             parent_hashes: (0..commit.parent_count())
@@ -296,6 +302,27 @@ mod tests {
             Some("origin".to_string())
         );
     }
+    #[test]
+    fn detached_linked_worktree_tip_is_part_of_the_graph() {
+        let (temp, _) = test_support::init_test_repo("detached_worktree_graph");
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("detached");
+        let output = super::super::process::spawn_git_command(
+            temp.path_str(),
+            &["worktree", "add", "--detach", path.to_str().unwrap()],
+            "create detached worktree",
+        )
+        .unwrap();
+        assert!(output.status.success());
+        let detached = git2::Repository::open(&path).unwrap();
+        test_support::write_file(&path, "detached.txt", "only here");
+        let tip = test_support::commit_all(&detached, "detached change").to_string();
+        let service = GitService::open(temp.path_str()).unwrap();
+        let snapshot = service.load_repo(10);
+        assert!(!snapshot.has_more_commits);
+        assert!(snapshot.commits.iter().any(|c| c.hash == tip));
+    }
+
     #[test]
     fn unborn_branch_has_its_name_and_no_line_to_other_history() {
         let (temp, repo) = test_support::init_test_repo("unborn_graph");

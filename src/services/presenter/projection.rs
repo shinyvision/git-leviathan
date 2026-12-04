@@ -46,6 +46,8 @@ pub fn compute_signature(snapshot: &RepoSnapshot) -> ProjectionSignature {
 
     snapshot.stashes.len().hash(&mut h);
     for s in &snapshot.stashes {
+        s.key.hash(&mut h);
+        s.message.hash(&mut h);
         s.hash.hash(&mut h);
         s.parent_hash.hash(&mut h);
         s.index_hash.hash(&mut h);
@@ -214,10 +216,13 @@ pub fn project_repo(snapshot: RepoSnapshot) -> RepositoryProjection {
         .map(|w| (w.branch_name.as_str(), &w.path))
         .collect();
 
-    let stash_index_by_hash: HashMap<String, usize> = stashes
-        .iter()
-        .map(|stash| (stash.hash.clone(), stash.stash_index))
-        .collect();
+    let mut stash_indices = HashMap::<&str, std::collections::VecDeque<usize>>::new();
+    for stash in &stashes {
+        stash_indices
+            .entry(&stash.hash)
+            .or_default()
+            .push_back(stash.stash_index);
+    }
     // Snapshot the pre-inject commit order so we can decide, per stash, whether
     // its parent is the bottom-most leaf in view or is a mid-branch commit.
     let original_commit_hashes: Vec<String> =
@@ -313,8 +318,11 @@ pub fn project_repo(snapshot: RepoSnapshot) -> RepositoryProjection {
     let mut commits: Vec<Commit> = commit_snapshots
         .iter()
         .map(|snapshot| {
-            if let Some(stash_index) = stash_index_by_hash.get(&snapshot.hash) {
-                project_stash_commit(snapshot, *stash_index)
+            if let Some(stash_index) = stash_indices
+                .get_mut(snapshot.hash.as_str())
+                .and_then(|indices| indices.pop_front())
+            {
+                project_stash_commit(snapshot, stash_index)
             } else {
                 project_commit(snapshot)
             }
@@ -846,6 +854,7 @@ pub fn build_sidebar_sections(
         .iter()
         .map(|stash| SidebarStash {
             stash_index: stash.stash_index,
+            key: stash.key.clone(),
             hash: stash.hash.clone(),
             display_name: stash_display_name(&stash.message),
         })
@@ -1153,6 +1162,7 @@ mod tests {
             dirty: None,
             stashes: vec![StashSnapshot {
                 stash_index: 0,
+                key: "stash entry".into(),
                 hash: stash_wip.into(),
                 parent_hash: base.into(),
                 index_hash: Some(stash_index.into()),
@@ -1227,6 +1237,7 @@ mod tests {
             dirty: None,
             stashes: vec![StashSnapshot {
                 stash_index: 0,
+                key: "stash entry".into(),
                 hash: stash_wip.into(),
                 parent_hash: b3.into(),
                 index_hash: Some(stash_index.into()),
@@ -1295,6 +1306,7 @@ mod tests {
             dirty: None,
             stashes: vec![StashSnapshot {
                 stash_index: 0,
+                key: "stash entry".into(),
                 hash: stash_wip.into(),
                 parent_hash: base.into(),
                 index_hash: Some(stash_index.into()),
@@ -1386,6 +1398,7 @@ mod tests {
             dirty: None,
             stashes: vec![StashSnapshot {
                 stash_index: 0,
+                key: "stash entry".into(),
                 hash: stash_wip.into(),
                 parent_hash: base.into(),
                 index_hash: Some(stash_index.into()),
@@ -1480,6 +1493,7 @@ mod tests {
             dirty: None,
             stashes: vec![StashSnapshot {
                 stash_index: 0,
+                key: "stash entry".into(),
                 hash: stash_wip.into(),
                 parent_hash: leaf.into(),
                 index_hash: Some(stash_index.into()),

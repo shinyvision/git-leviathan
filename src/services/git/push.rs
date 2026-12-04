@@ -35,6 +35,9 @@ pub(super) fn push_current_branch(service: &GitService) -> Result<PushOutcome, G
     let local_branch = current_branch_shorthand(service)?;
     let tracking_remote = config_string(service, &format!("branch.{local_branch}.remote"));
     let remote_name = configured_push_remote(service, &local_branch, tracking_remote.as_deref())?;
+    if let Some(outcome) = push_configured_branch(service, &local_branch, &remote_name)? {
+        return Ok(outcome);
+    }
     let merge_ref = config_string(service, &format!("branch.{local_branch}.merge"));
     let Some(upstream) = merge_ref
         .as_deref()
@@ -59,6 +62,117 @@ pub(super) fn push_current_branch(service: &GitService) -> Result<PushOutcome, G
         },
         PushMode::Normal,
     )
+}
+
+/// Keep the action scoped to the current branch while honoring its configured
+/// destinations, including a different push namespace or more than one ref.
+fn push_configured_branch(
+    service: &GitService,
+    branch: &str,
+    remote: &str,
+) -> Result<Option<PushOutcome>, GitError> {
+    let dir = command_dir(&service.repo)?;
+    let settings = super::process::spawn_git_command(
+        &dir,
+        &[
+            "config",
+            "-z",
+            "--get-all",
+            &format!("remote.{remote}.push"),
+        ],
+        "read push refspecs",
+    )?;
+    if settings.status.code() == Some(1) {
+        return Ok(None);
+    }
+    if !settings.status.success() {
+        return Err(GitError::Other(process_output_detail(&settings)));
+    }
+    // Git resolves wildcard refspecs, shorthand names, HEAD, matching
+    // branches and custom namespaces against the advertised remote refs.
+    // The dry run must not run a pre-push hook a second time.
+    let plan = run_git_command(
+        &dir,
+        &[
+            "push",
+            "--dry-run",
+            "--no-verify",
+            "--porcelain",
+            "--",
+            remote,
+        ],
+        "resolve configured push destinations",
+        Some(NETWORK_TIMEOUT),
+        &[("LC_ALL", "C")],
+    )?;
+    let source = format!("refs/heads/{branch}");
+    let mut advertised = Vec::new();
+    for line in String::from_utf8_lossy(&plan.stdout).lines() {
+        if line.starts_with("To ") {
+            advertised.push(std::collections::BTreeSet::new());
+            continue;
+        }
+        let Some((_, refs)) = line.split_once('\t') else {
+            continue;
+        };
+        let Some((mapping, _)) = refs.split_once('\t') else {
+            continue;
+        };
+        let Some((from, to)) = mapping.split_once(':') else {
+            continue;
+        };
+        if (from == source || from == "HEAD") && git2::Reference::is_valid_name(to) {
+            if let Some(destinations) = advertised.last_mut() {
+                destinations.insert(format!("{source}:{to}"));
+            }
+        }
+    }
+    // With multiple push URLs, matching (:) may resolve differently on
+    // each. Sending the union to every server would create unintended refs.
+    let specs = advertised.pop().unwrap_or_default();
+    if advertised.iter().any(|other| other != &specs) {
+        return Err(GitError::Other(
+            "configured push URLs resolve to different destination refs for this branch".into(),
+        ));
+    }
+    if specs.is_empty() {
+        if !plan.status.success() {
+            return Err(GitError::Other(process_output_detail(&plan)));
+        }
+        return Err(GitError::Other(format!(
+            "the push refspecs for '{remote}' do not include branch '{branch}'"
+        )));
+    }
+    let mut args = vec!["push", "--porcelain", "--", remote];
+    args.extend(specs.iter().map(String::as_str));
+    let output = run_git_command(
+        &dir,
+        &args,
+        "push",
+        Some(NETWORK_TIMEOUT),
+        &[("LC_ALL", "C")],
+    )?;
+    if output.status.success() {
+        return Ok(Some(PushOutcome::Pushed));
+    }
+    if specs.len() == 1 {
+        if let Some((_, destination)) = specs
+            .first()
+            .and_then(|spec| spec.split_once(":refs/heads/"))
+        {
+            if rejected_as_behind(&output.stdout) {
+                return Ok(Some(PushOutcome::BehindRemote(PushTarget {
+                    local_branch: branch.into(),
+                    remote_name: remote.into(),
+                    remote_branch: destination.into(),
+                })));
+            }
+        }
+    }
+    Err(GitError::Other(format!(
+        "push failed: {}",
+        process_output_detail(&output)
+    )))
 }
 
 pub(super) fn push_and_set_upstream(
@@ -299,25 +413,26 @@ fn run_git_push(
     if output.status.success() {
         return Ok(PushOutcome::Pushed);
     }
-    let porcelain = String::from_utf8_lossy(&output.stdout);
-    if !matches!(mode, PushMode::Force)
-        && porcelain
-            .lines()
-            .filter_map(|line| line.strip_prefix("!\t"))
-            .filter_map(|line| line.split_once('\t'))
-            .any(|(_, reason)| {
-                matches!(
-                    reason,
-                    "[rejected] (non-fast-forward)" | "[rejected] (fetch first)"
-                )
-            })
-    {
+    if !matches!(mode, PushMode::Force) && rejected_as_behind(&output.stdout) {
         return Ok(PushOutcome::BehindRemote(target));
     }
     Err(GitError::Other(format!(
         "push failed: {}",
         process_output_detail(&output)
     )))
+}
+
+fn rejected_as_behind(stdout: &[u8]) -> bool {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("!\t"))
+        .filter_map(|line| line.split_once('\t'))
+        .any(|(_, why)| {
+            matches!(
+                why,
+                "[rejected] (non-fast-forward)" | "[rejected] (fetch first)"
+            )
+        })
 }
 
 #[cfg(test)]
@@ -383,6 +498,41 @@ mod tests {
         let pushed_oid = commit_all(&repo, "local ahead");
 
         (temp_repo, upstream_temp, fork_temp, base_oid, pushed_oid)
+    }
+
+    #[test]
+    fn push_uses_configured_destination_only_for_current_branch() {
+        let (temp, repo) = init_test_repo("push_configured_refspec");
+        ensure_main_checked_out(&repo);
+        let (remote, bare) = init_bare_test_repo("configured_refspec_remote");
+        add_file_remote(&repo, "origin", remote.path_str());
+        push_refspec(&repo, "origin", "refs/heads/main:refs/heads/main");
+        let base = repo.head().unwrap().target().unwrap();
+        create_branch(&repo, "other");
+        repo.config()
+            .unwrap()
+            .set_str("remote.origin.push", "refs/heads/*:refs/heads/review/*")
+            .unwrap();
+        write_file(&temp.path, "tracked.txt", "ahead");
+        let tip = commit_all(&repo, "next");
+        #[cfg(unix)]
+        crate::services::test_support::install_logging_hook(&repo, "pre-push", "ok", 0);
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        assert!(matches!(
+            service.push_current_branch().unwrap(),
+            PushOutcome::Pushed
+        ));
+        assert_eq!(bare_branch_target(remote.path_str(), "review/main"), tip);
+        assert_eq!(bare_branch_target(remote.path_str(), "main"), base);
+        assert!(bare.find_reference("refs/heads/review/other").is_err());
+        #[cfg(unix)]
+        assert_eq!(
+            crate::services::test_support::read_hook_log(&repo)
+                .lines()
+                .filter(|l| l.starts_with("pre-push "))
+                .count(),
+            1
+        );
     }
 
     #[test]

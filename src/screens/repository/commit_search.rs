@@ -25,12 +25,35 @@ pub use sw::SearchWidgetMessage as CommitSearchMessage;
 #[derive(Debug, Clone)]
 pub(super) struct CommitSearch {
     widget: SearchWidget<usize>,
+    pending: Option<SearchTarget>,
+    has_more: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SearchTarget {
+    AtOrAfter(usize),
+    Last,
+}
+
+impl SearchTarget {
+    fn position(self, matches: &[usize], has_more: bool) -> Option<usize> {
+        match self {
+            SearchTarget::AtOrAfter(anchor) => matches
+                .iter()
+                .position(|i| *i >= anchor)
+                .or_else(|| (!has_more && !matches.is_empty()).then_some(0)),
+            SearchTarget::Last if !has_more => matches.len().checked_sub(1),
+            SearchTarget::Last => None,
+        }
+    }
 }
 
 impl CommitSearch {
     pub(super) fn new() -> Self {
         Self {
             widget: SearchWidget::new(COMMITS_SEARCH_ID),
+            pending: None,
+            has_more: false,
         }
     }
 
@@ -72,7 +95,7 @@ impl CommitSearch {
     }
 
     pub(super) fn recompute_matches(&mut self, commits: &[Commit], anchor_idx: Option<usize>) {
-        let needle = self.widget.query().trim().to_ascii_lowercase();
+        let needle = self.widget.query().trim().to_lowercase();
         if needle.is_empty() {
             self.widget.clear_matches();
             return;
@@ -95,6 +118,7 @@ impl CommitSearch {
         self.widget.set_matches(matches, Some(initial));
     }
 
+    #[cfg(test)]
     pub(super) fn go_next(&mut self) -> Option<usize> {
         self.widget.go_next()
     }
@@ -105,9 +129,9 @@ impl CommitSearch {
 }
 
 fn commit_matches(commit: &Commit, needle_lower: &str) -> bool {
-    commit.message.to_ascii_lowercase().contains(needle_lower)
-        || commit.author.to_ascii_lowercase().contains(needle_lower)
-        || commit.hash.to_ascii_lowercase().contains(needle_lower)
+    commit.message.to_lowercase().contains(needle_lower)
+        || commit.author.to_lowercase().contains(needle_lower)
+        || commit.hash.to_lowercase().contains(needle_lower)
 }
 
 use iced::Task;
@@ -145,60 +169,68 @@ pub(super) fn handle_action(
             }
             Task::none()
         }
-        CommitSearchMessage::Submit => {
-            let step_back = screen.input.modifiers.shift();
-            let next_idx = screen.data.commit_search.as_mut().and_then(|search| {
-                if step_back {
-                    search.go_previous()
-                } else {
-                    search.go_next()
-                }
-            });
-            match next_idx {
-                Some(idx) => select_and_scroll(screen, idx),
-                None => Task::none(),
-            }
-        }
         CommitSearchMessage::InputChanged(query) => {
-            let matched_idx = {
-                let Some(search) = screen.data.commit_search.as_mut() else {
-                    return Task::none();
-                };
-                search.set_query(
-                    query,
-                    screen.data.snapshot.commits(),
-                    screen.data.selection.anchor(),
-                );
-                search.current_match_idx()
+            let Some(search) = screen.data.commit_search.as_mut() else {
+                return Task::none();
             };
-            match matched_idx {
-                Some(idx) => select_and_scroll(screen, idx),
-                None => Task::none(),
+            let anchor = screen.data.selection.anchor();
+            search.set_query(query, screen.data.snapshot.commits(), anchor);
+            search.pending = search
+                .is_dimming_active()
+                .then_some(SearchTarget::AtOrAfter(anchor));
+            resolve_search(screen)
+        }
+        CommitSearchMessage::Next | CommitSearchMessage::Previous | CommitSearchMessage::Submit => {
+            let previous = matches!(action, CommitSearchMessage::Previous)
+                || (matches!(action, CommitSearchMessage::Submit)
+                    && screen.input.modifiers.shift());
+            let Some(search) = screen.data.commit_search.as_mut() else {
+                return Task::none();
+            };
+            if !search.is_dimming_active() {
+                return Task::none();
             }
-        }
-        CommitSearchMessage::Next => {
-            let Some(idx) = screen
-                .data
-                .commit_search
-                .as_mut()
-                .and_then(|search| search.go_next())
-            else {
-                return Task::none();
-            };
-            select_and_scroll(screen, idx)
-        }
-        CommitSearchMessage::Previous => {
-            let Some(idx) = screen
-                .data
-                .commit_search
-                .as_mut()
-                .and_then(|search| search.go_previous())
-            else {
-                return Task::none();
-            };
-            select_and_scroll(screen, idx)
+            if previous && search.current_match_idx() == search.matches().first().copied() {
+                search.pending = Some(SearchTarget::Last);
+            } else if previous {
+                search.pending = None;
+                return search
+                    .go_previous()
+                    .map(|idx| select_and_scroll(screen, idx))
+                    .unwrap_or_else(Task::none);
+            } else {
+                search.pending = Some(SearchTarget::AtOrAfter(
+                    search.current_match_idx().map(|i| i + 1).unwrap_or(0),
+                ));
+            }
+            resolve_search(screen)
         }
     }
+}
+
+/// Continue into older history before wrapping around to a loaded match.
+fn resolve_search(screen: &mut RepositoryScreen) -> Task<Message> {
+    let Some(search) = screen.data.commit_search.as_mut() else {
+        return Task::none();
+    };
+    search.has_more = screen.panels.center.has_more_commits;
+    let Some(target) = search.pending else {
+        return Task::none();
+    };
+    let position = target.position(search.matches(), search.has_more);
+    if let Some(position) = position {
+        search.pending = None;
+        search.widget.select_match(position);
+        let idx = search.matches()[position];
+        return select_and_scroll(screen, idx);
+    }
+    if !search.has_more {
+        search.pending = None;
+    } else if !screen.panels.center.loading_more_commits {
+        screen.panels.center.loading_more_commits = true;
+        return super::commands::helpers::load_more_commits(screen);
+    }
+    Task::none()
 }
 
 fn select_and_scroll(screen: &mut RepositoryScreen, idx: usize) -> Task<Message> {
@@ -213,13 +245,14 @@ fn select_and_scroll(screen: &mut RepositoryScreen, idx: usize) -> Task<Message>
 
 /// Recomputes the active search's match set against the current commit list
 /// (e.g., after a repo reload shifted indices). No-op when search is closed.
-pub(super) fn refresh_matches(screen: &mut RepositoryScreen) {
+pub(super) fn refresh_matches(screen: &mut RepositoryScreen) -> Task<Message> {
     if let Some(search) = screen.data.commit_search.as_mut() {
         search.recompute_matches(
             screen.data.snapshot.commits(),
             Some(screen.data.selection.anchor()),
         );
     }
+    resolve_search(screen)
 }
 
 fn search_bar_view<'a>(search: &'a CommitSearch) -> Element<'a, Message> {
@@ -228,6 +261,7 @@ fn search_bar_view<'a>(search: &'a CommitSearch) -> Element<'a, Message> {
         search.query(),
         search.widget.current_match_index(),
         search.matches().len(),
+        search.has_more && search.is_dimming_active(),
         |msg| Message::repo(RepositoryMessage::CommitSearch(msg)),
     )
 }
@@ -274,6 +308,16 @@ mod tests {
             mk("ddd444", "Docs update", "Alice"),
             mk("eee555", "Login regression test", "Dave"),
         ]
+    }
+
+    #[test]
+    fn search_continues_across_pages_before_wrapping() {
+        let target = SearchTarget::AtOrAfter(500);
+        assert_eq!(target.position(&[4], true), None);
+        assert_eq!(target.position(&[4, 502], false), Some(1));
+        assert_eq!(target.position(&[4], false), Some(0));
+        assert_eq!(SearchTarget::Last.position(&[4], true), None);
+        assert_eq!(SearchTarget::Last.position(&[4, 502], false), Some(1));
     }
 
     #[test]

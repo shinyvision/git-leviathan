@@ -88,7 +88,7 @@ pub(super) fn on_refs_reloaded(
                 prior_anchor_hash,
                 prior_selected_hashes,
             );
-            super::super::commit_search::refresh_matches(screen);
+            let search = super::super::commit_search::refresh_matches(screen);
 
             let reload_dirty_diff = super::helpers::sync_dirty_diff_after_reload(screen);
 
@@ -98,9 +98,9 @@ pub(super) fn on_refs_reloaded(
             let load_selected_diff = super::helpers::load_selected_commit_diff_task(screen);
 
             if let Some(task) = super::helpers::try_resolve_pending_focus(screen) {
-                return Task::batch(vec![task, reload_dirty_diff, load_selected_diff]);
+                return Task::batch(vec![task, reload_dirty_diff, load_selected_diff, search]);
             }
-            Task::batch(vec![reload_dirty_diff, load_selected_diff])
+            Task::batch(vec![reload_dirty_diff, load_selected_diff, search])
         }
         Err(e) => {
             eprintln!("git_leviathan: refs reload failed: {}", e);
@@ -145,7 +145,7 @@ pub(super) fn on_graph_and_refs_reloaded(
     match result {
         Ok(refs) => {
             apply_fetched_refs(&mut screen.data, &mut screen.panels.center, refs);
-            Task::none()
+            super::super::commit_search::refresh_matches(screen)
         }
         Err(e) => {
             eprintln!("git_leviathan: refs reload after fetch failed: {}", e);
@@ -182,9 +182,12 @@ pub(super) fn on_more_commits_loaded(
                 &mut screen.data.branch_popout,
             );
             span.finish_with("applied", true);
-            super::super::commit_search::refresh_matches(screen);
+            let search = super::super::commit_search::refresh_matches(screen);
 
-            super::helpers::try_resolve_pending_focus(screen).unwrap_or(Task::none())
+            Task::batch([
+                search,
+                super::helpers::try_resolve_pending_focus(screen).unwrap_or_else(Task::none),
+            ])
         }
         Err(e) => {
             eprintln!("git_leviathan: failed to load older commits: {}", e);

@@ -504,8 +504,7 @@ pub(super) fn discard_files(service: &GitService, selected: &[String]) -> Result
             }
         }
     }
-    let head = head_object(service)?;
-    let head_tree = head.as_ref().and_then(|object| object.peel_to_tree().ok());
+    let head_tree = super::helpers::head_tree(&service.repo)?;
     if let Some(workdir) = service.repo.workdir() {
         for name in &paths {
             let path = super::paths::native(name);
@@ -732,10 +731,7 @@ fn protect_ignored_files(
 /// A hard reset or stash can remove an obstructing directory before Git
 /// clean gets a chance to protect its ignored files and nested repositories.
 pub(super) fn protect_checkout_obstructions(service: &GitService) -> Result<(), GitError> {
-    let tree = head_object(service)?
-        .map(|head| head.peel_to_tree())
-        .transpose()
-        .map_err(|e| wrap_git2_error("read checkout tree", e))?;
+    let tree = super::helpers::head_tree(&service.repo)?;
     let dir = command_dir(&service.repo)?;
     if let Some(tree) = tree.as_ref() {
         protect_ignored_files(&dir, tree, true)?;
@@ -797,10 +793,7 @@ pub(super) fn discard_all_dirty_changes(service: &mut GitService) -> Result<(), 
     let repo_dir = command_dir(&service.repo)?;
     protect_checkout_obstructions(service)?;
     let workdir = Path::new(&repo_dir);
-    let tree = head_object(service)?
-        .map(|head| head.peel_to_tree())
-        .transpose()
-        .map_err(|e| wrap_git2_error("read discard tree", e))?;
+    let tree = super::helpers::head_tree(&service.repo)?;
     let mut paths: Vec<_> = native_status(&service.repo, false)?
         .into_iter()
         .map(|r| super::paths::native(r.path.trim_end_matches('/')))
@@ -935,9 +928,7 @@ pub(super) fn dirty_diff_old_path(
     staged: bool,
 ) -> Result<String, GitError> {
     let source_exists = if staged {
-        repo.head()
-            .ok()
-            .and_then(|h| h.peel_to_tree().ok())
+        super::helpers::head_tree(repo)?
             .is_some_and(|tree| tree.get_path(&super::paths::native(path)).is_ok())
     } else {
         super::helpers::index_entry(repo, path).is_some()
@@ -975,21 +966,6 @@ fn expand_rename_sources(
         }
     }
     Ok(paths)
-}
-
-fn head_object(service: &GitService) -> Result<Option<git2::Object<'_>>, GitError> {
-    match service.repo.revparse_single("HEAD") {
-        Ok(object) => Ok(Some(object)),
-        Err(err)
-            if matches!(
-                err.code(),
-                git2::ErrorCode::UnbornBranch | git2::ErrorCode::NotFound
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(err) => Err(wrap_git2_error("read HEAD", err)),
-    }
 }
 
 fn commit_message(summary: &str, description: &str) -> String {

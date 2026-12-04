@@ -2,7 +2,7 @@ use std::cell::RefCell;
 
 use crate::services::git_error::GitError;
 
-use super::helpers::{find_commit_or, wrap_git2_error};
+use super::helpers::{wrap_git2_error, HistoryReplacements};
 use super::GitService;
 
 pub const MAX_HIGHLIGHT_FILE_BYTES: usize = 5 * 1024 * 1024;
@@ -162,11 +162,7 @@ pub(super) fn load_working_tree_diff(
             opts.pathspec(super::paths::bytes(&old_path).as_ref());
         }
         let mut diff = if is_staged {
-            let head_tree = repo
-                .head()
-                .ok()
-                .and_then(|head| head.peel_to_commit().ok())
-                .and_then(|commit| commit.tree().ok());
+            let head_tree = super::helpers::head_tree(repo)?;
             repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut opts))
                 .map_err(|e| wrap_git2_error("create staged diff", e))?
         } else {
@@ -384,11 +380,9 @@ fn signature_for_paths(
 ) -> DirtyDiffSignature {
     let left_key = |id: git2::Oid, mode: u32| format!("{old_path}:{mode:o}:{id}");
     if is_staged {
-        let head = repo
-            .head()
+        let head = super::helpers::head_tree(repo)
             .ok()
-            .and_then(|h| h.peel_to_commit().ok())
-            .and_then(|c| c.tree().ok())
+            .flatten()
             .and_then(|t| t.get_path(&super::paths::native(old_path)).ok())
             .map(|e| left_key(e.id(), e.filemode() as u32));
         let index =
@@ -451,16 +445,19 @@ fn load_commit_file_diff_from_repo(
 ) -> Result<WorkingTreeDiffResult, GitError> {
     let commit_oid = git2::Oid::from_str(commit_hash)
         .map_err(|e| GitError::Other(format!("invalid commit hash: {e}")))?;
-    let commit = find_commit_or(repo, commit_oid)?;
+    let replacements = HistoryReplacements::load(repo)?;
+    let commit = replacements.commit(repo, commit_oid)?;
 
     let tree = commit.tree().ok();
-    let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
+    let parent_tree = replacements.parent_tree(repo, &commit, 0)?;
 
     if tree
         .as_ref()
         .is_none_or(|t| t.get_path(&super::paths::native(file_path)).is_err())
     {
-        if let Some(untracked) = stash_untracked_tree_for_path(repo, &commit, file_path) {
+        if let Some(untracked) =
+            stash_untracked_tree_for_path(repo, &replacements, commit_oid, &commit, file_path)
+        {
             return history_file_diff_from_path(
                 repo,
                 parent_tree.as_ref(),
@@ -515,13 +512,15 @@ fn history_file_diff_from_path(
 
 fn stash_untracked_tree_for_path<'repo>(
     repo: &'repo git2::Repository,
+    replacements: &HistoryReplacements,
+    oid: git2::Oid,
     commit: &git2::Commit<'repo>,
     file_path: &str,
 ) -> Option<git2::Tree<'repo>> {
-    if !super::diff::is_current_stash_commit(repo, commit.id()) {
+    if !super::diff::is_current_stash_commit(repo, oid) {
         return None;
     }
-    let tree = commit.parent(2).ok().and_then(|p| p.tree().ok())?;
+    let tree = replacements.parent_tree(repo, commit, 2).ok()??;
     tree.get_path(&super::paths::native(file_path)).ok()?;
     Some(tree)
 }
@@ -768,11 +767,7 @@ fn large_workdir_content(path: &std::path::Path, size: usize) -> FileContent {
 }
 
 fn content_from_head(repo: &git2::Repository, file_path: &str) -> FileContent {
-    let head_tree = repo
-        .head()
-        .ok()
-        .and_then(|head| head.peel_to_commit().ok())
-        .and_then(|commit| commit.tree().ok());
+    let head_tree = super::helpers::head_tree(repo).ok().flatten();
 
     content_from_tree(repo, head_tree.as_ref(), file_path)
 }

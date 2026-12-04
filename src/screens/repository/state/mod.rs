@@ -298,19 +298,34 @@ impl RepositoryData {
     pub(in crate::screens::repository) fn stash_info_for_commit(
         &self,
         idx: usize,
-    ) -> Option<(usize, String)> {
+    ) -> Option<&crate::view_model::SidebarStash> {
         let commit = self.snapshot.commits().get(idx)?;
         if !matches!(commit.kind, CommitKind::Stash) {
             return None;
         }
         for section in self.snapshot.sidebar_sections() {
             for stash in &section.stashes {
-                if stash.hash == commit.hash {
-                    return Some((stash.stash_index, stash.display_name.clone()));
+                if stash.hash == commit.hash
+                    && commit.short_hash == format!("stash@{{{}}}", stash.stash_index)
+                {
+                    return Some(stash);
                 }
             }
         }
         None
+    }
+
+    pub(in crate::screens::repository) fn stash_commit_index(&self, key: &str) -> Option<usize> {
+        let stash = self
+            .snapshot
+            .sidebar_sections()
+            .iter()
+            .flat_map(|section| &section.stashes)
+            .find(|s| s.key == key)?;
+        let label = format!("stash@{{{}}}", stash.stash_index);
+        self.snapshot.commits().iter().position(|c| {
+            c.kind == CommitKind::Stash && c.hash == stash.hash && c.short_hash == label
+        })
     }
 
     pub(in crate::screens::repository) fn selected_commit(
@@ -320,18 +335,15 @@ impl RepositoryData {
         self.snapshot.commits().get(selected_commit)
     }
 
-    /// The commit hash of the stash at reflog index `stash_index` in the
-    /// current snapshot. Stash operations resolve to this stable hash so a
-    /// shifted index (auto-stash pushed/popped in between) can't drop the
-    /// wrong stash.
-    pub(in crate::screens::repository) fn stash_hash_for_index(
+    /// Stash reflog entry selected at this index in the current snapshot.
+    pub(in crate::screens::repository) fn stash_key_for_index(
         &self,
         stash_index: usize,
     ) -> Option<String> {
         for section in self.snapshot.sidebar_sections() {
             for stash in &section.stashes {
                 if stash.stash_index == stash_index {
-                    return Some(stash.hash.clone());
+                    return Some(stash.key.clone());
                 }
             }
         }

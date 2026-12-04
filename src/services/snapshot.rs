@@ -60,6 +60,8 @@ pub struct RefsSnapshot {
 #[derive(Debug, Clone)]
 pub struct StashSnapshot {
     pub stash_index: usize,
+    /// Identity of this specific entry in the shared stash reflog.
+    pub key: String,
     pub hash: String,
     pub parent_hash: String,
     /// Second parent of the stash commit — points to the staged-index commit

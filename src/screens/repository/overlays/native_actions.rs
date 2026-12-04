@@ -105,10 +105,10 @@ pub(super) fn confirm_stash_delete(
     let Some(ctx) = ctx else {
         return DialogDispatch::Task(Task::none());
     };
-    let Some(stash_hash) = manager
+    let Some(stash_key) = manager
         .toolbar_dialog
         .as_ref()
-        .and_then(stash_delete::stash_hash)
+        .and_then(stash_delete::stash_key)
     else {
         return DialogDispatch::Task(Task::none());
     };
@@ -125,7 +125,7 @@ pub(super) fn confirm_stash_delete(
     let task = Task::perform(
         git_write_work(move || {
             repository
-                .drop_stash(&stash_hash)
+                .drop_stash(&stash_key)
                 .map(|s| presenter.project_loaded(s))
         }),
         move |result| {

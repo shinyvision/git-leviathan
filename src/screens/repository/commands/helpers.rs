@@ -24,7 +24,18 @@ use super::super::{RepositoryMessage, RepositoryScreen};
 pub(in crate::screens::repository) fn load_more_commits(
     screen: &mut RepositoryScreen,
 ) -> Task<Message> {
-    let next_commit_limit = screen.data.snapshot.commits().len() + COMMIT_LOAD_LIMIT;
+    let loaded = screen.data.snapshot.commits().len();
+    let additional = if screen
+        .data
+        .commit_search
+        .as_ref()
+        .is_some_and(|search| search.is_dimming_active())
+    {
+        loaded.max(COMMIT_LOAD_LIMIT)
+    } else {
+        COMMIT_LOAD_LIMIT
+    };
+    let next_commit_limit = loaded.saturating_add(additional);
     let repo_version = screen.panels.center.repo_version;
     let repo = screen.fleet.active().clone();
     let presenter = screen.presenter.clone();
@@ -70,7 +81,7 @@ pub(in crate::screens::repository) fn try_resolve_pending_focus(
 ) -> Option<Task<Message>> {
     let focus = screen.data.pending_focus.clone()?;
     let idx = match &focus {
-        PendingFocus::Stash { hash } => screen.data.commit_index_for_hash(hash),
+        PendingFocus::Stash { key } => screen.data.stash_commit_index(key),
         PendingFocus::Commit { hash } => screen.data.commit_index_for_hash(hash),
     };
     if let Some(idx) = idx {
@@ -111,13 +122,13 @@ pub(in crate::screens::repository) fn handle_repo_loaded(
     // rewrite history, leaving the old index out of range or pointing at an
     // unrelated commit.
     restore_selection_by_hash(&mut screen.data, prior_anchor_hash, prior_selected_hashes);
-    commit_search::refresh_matches(screen);
+    let search = commit_search::refresh_matches(screen);
 
     let reload_dirty_diff = sync_dirty_diff_after_reload(screen);
 
     let primary = try_resolve_pending_focus(screen).unwrap_or_else(Task::none);
     let load_selected = load_selected_commit_diff_task(screen);
-    Task::batch(vec![primary, load_selected, reload_dirty_diff])
+    Task::batch(vec![primary, load_selected, reload_dirty_diff, search])
 }
 
 pub(in crate::screens::repository) fn pending_reload_task_after_write(
@@ -215,14 +226,27 @@ pub(in crate::screens::repository) fn load_selected_commit_diff_task(
 /// selection can be re-located by hash after `data` is swapped.
 pub(in crate::screens::repository) fn capture_selection_hashes(
     data: &RepositoryData,
-) -> (Option<String>, Vec<String>) {
-    let commits = data.snapshot.commits();
-    let anchor_hash = commits.get(data.selection.anchor()).map(|c| c.hash.clone());
-    let selected_hashes: Vec<String> = data
+) -> (Option<PendingFocus>, Vec<PendingFocus>) {
+    let identity = |idx| {
+        if let Some(stash) = data.stash_info_for_commit(idx) {
+            Some(PendingFocus::Stash {
+                key: stash.key.clone(),
+            })
+        } else {
+            data.snapshot
+                .commits()
+                .get(idx)
+                .map(|c| PendingFocus::Commit {
+                    hash: c.hash.clone(),
+                })
+        }
+    };
+    let anchor_hash = identity(data.selection.anchor());
+    let selected_hashes = data
         .selection
         .selected_indices()
         .into_iter()
-        .filter_map(|idx| commits.get(idx).map(|c| c.hash.clone()))
+        .filter_map(identity)
         .collect();
     (anchor_hash, selected_hashes)
 }
@@ -234,18 +258,17 @@ pub(in crate::screens::repository) fn capture_selection_hashes(
 /// no longer matches anything in the snapshot.
 pub(in crate::screens::repository) fn restore_selection_by_hash(
     data: &mut RepositoryData,
-    prior_anchor_hash: Option<String>,
-    prior_selected_hashes: Vec<String>,
+    prior_anchor_hash: Option<PendingFocus>,
+    prior_selected_hashes: Vec<PendingFocus>,
 ) {
     let (new_anchor, new_indices): (Option<usize>, Vec<usize>) = {
         let new_commits = data.snapshot.commits();
-        let new_indices: Vec<usize> = prior_selected_hashes
-            .iter()
-            .filter_map(|hash| new_commits.iter().position(|c| &c.hash == hash))
-            .collect();
-        let new_anchor = prior_anchor_hash
-            .as_ref()
-            .and_then(|hash| new_commits.iter().position(|c| &c.hash == hash));
+        let index = |target: &PendingFocus| match target {
+            PendingFocus::Stash { key } => data.stash_commit_index(key),
+            PendingFocus::Commit { hash } => new_commits.iter().position(|c| &c.hash == hash),
+        };
+        let new_indices = prior_selected_hashes.iter().filter_map(index).collect();
+        let new_anchor = prior_anchor_hash.as_ref().and_then(index);
         (new_anchor, new_indices)
     };
 

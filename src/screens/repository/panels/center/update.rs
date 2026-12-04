@@ -503,11 +503,7 @@ pub(in crate::screens::repository) fn update(
             }
 
             if let Some(hash) = ctx.data.commit_hash(commit_idx) {
-                let (stash_index, stash_display_name) =
-                    match ctx.data.stash_info_for_commit(commit_idx) {
-                        Some((idx, name)) => (Some(idx), Some(name)),
-                        None => (None, None),
-                    };
+                let stash = ctx.data.stash_info_for_commit(commit_idx).cloned();
                 let selected_indices = ctx.data.selection.selected_indices();
                 let selected_hashes = selected_indices
                     .iter()
@@ -520,8 +516,7 @@ pub(in crate::screens::repository) fn update(
                         commit_idx,
                         commit_hash: hash,
                         position,
-                        stash_index,
-                        stash_display_name,
+                        stash,
                         selected_indices,
                         selected_hashes,
                     });
@@ -551,7 +546,7 @@ pub(in crate::screens::repository) fn update(
                 },
             )
         }
-        CenterAction::StashApplyRequested { stash_hash } => {
+        CenterAction::StashApplyRequested { stash_key } => {
             ctx.data.branch_popout.close_context_menu();
             let Some(operation_id) = ctx.data.operations.begin_write() else {
                 return Task::none();
@@ -561,7 +556,7 @@ pub(in crate::screens::repository) fn update(
             let tab_id = ctx.tab_id;
             Task::perform(
                 git_write_work(move || {
-                    repo.apply_stash(&stash_hash)
+                    repo.apply_stash(&stash_key)
                         .map(|o| presenter.project_stash_apply(o))
                 }),
                 move |result| {
@@ -576,17 +571,17 @@ pub(in crate::screens::repository) fn update(
             )
         }
         CenterAction::StashPopByIndex { stash_index } => {
-            let Some(stash_hash) = ctx.data.stash_hash_for_index(stash_index) else {
+            let Some(stash_key) = ctx.data.stash_key_for_index(stash_index) else {
                 return Task::none();
             };
             update(
                 panel,
                 detail_panel,
-                CenterAction::StashPopRequested { stash_hash },
+                CenterAction::StashPopRequested { stash_key },
                 ctx,
             )
         }
-        CenterAction::StashPopRequested { stash_hash } => {
+        CenterAction::StashPopRequested { stash_key } => {
             ctx.data.branch_popout.close_context_menu();
             let Some(operation_id) = ctx.data.operations.begin_write() else {
                 return Task::none();
@@ -596,7 +591,7 @@ pub(in crate::screens::repository) fn update(
             let tab_id = ctx.tab_id;
             Task::perform(
                 git_write_work(move || {
-                    repo.pop_stash(&stash_hash)
+                    repo.pop_stash(&stash_key)
                         .map(|o| presenter.project_stash_apply(o))
                 }),
                 move |result| {
@@ -611,13 +606,13 @@ pub(in crate::screens::repository) fn update(
             )
         }
         CenterAction::StashDeleteRequested {
-            stash_hash,
+            stash_key,
             display_name,
         } => {
             ctx.data.branch_popout.close_context_menu();
             ctx.overlay_manager
                 .open_toolbar_dialog(stash_delete::dialog(stash_delete::State {
-                    stash_hash,
+                    stash_key,
                     display_name,
                 }));
             panel.restore_center_list_scroll()

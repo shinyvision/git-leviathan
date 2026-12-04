@@ -845,17 +845,14 @@ fn run_request(
             Ok(GitOpEvents::empty())
         }
         GitOpRequest::StashPop { index } => {
-            // Resolve the stash's stable commit hash so the pop targets the
-            // right entry even if indices shift; `pop_stash` re-resolves the
-            // hash against the live reflog under its own lock.
             let snapshot = gateway.load_repo(1).map_err(|e| e.to_string())?;
-            let hash = snapshot
+            let key = snapshot
                 .stashes
                 .iter()
                 .find(|stash| stash.stash_index == *index)
-                .map(|stash| stash.hash.clone())
+                .map(|stash| stash.key.clone())
                 .ok_or_else(|| format!("no stash at index {index}"))?;
-            let _ = gateway.pop_stash(&hash).map_err(|e| e.to_string())?;
+            let _ = gateway.pop_stash(&key).map_err(|e| e.to_string())?;
             Ok(GitOpEvents::empty())
         }
         GitOpRequest::Reset { ref_name, mode } => {

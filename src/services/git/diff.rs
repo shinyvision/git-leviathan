@@ -4,7 +4,7 @@ use crate::core::{ChangeKind, ChangedFile};
 use crate::services::git_error::GitError;
 use crate::services::WorkingTreeDiffResult;
 
-use super::helpers::{find_commit_or, wrap_git2_error};
+use super::helpers::{wrap_git2_error, HistoryReplacements};
 use super::{CommitDiffResult, MergedCommitDiffResult};
 
 pub(super) fn load_merged_commit_file_diff(
@@ -26,12 +26,13 @@ pub(super) fn load_merged_commit_file_diff(
     // hashes[0] = newest commit, hashes[last] = oldest commit
     // Diff: oldest commit's parent tree → newest commit's tree for the specified file
     let newest_oid = parse_oid(&hashes[0])?;
-    let newest_commit = find_commit_or(&repo, newest_oid)?;
+    let replacements = HistoryReplacements::load(&repo)?;
+    let newest_commit = replacements.commit(&repo, newest_oid)?;
     let newest_tree = newest_commit.tree().ok();
 
     let oldest_oid = parse_oid(hashes.last().unwrap())?;
-    let oldest_commit = find_commit_or(&repo, oldest_oid)?;
-    let oldest_parent_tree = oldest_commit.parent(0).ok().and_then(|p| p.tree().ok());
+    let oldest_commit = replacements.commit(&repo, oldest_oid)?;
+    let oldest_parent_tree = replacements.parent_tree(&repo, &oldest_commit, 0)?;
 
     super::working_tree_diff::history_file_diff(
         &repo,
@@ -97,12 +98,13 @@ pub(super) fn load_merged_commit_diff(
     // the correct final status per path (e.g. add-then-delete collapses to nothing,
     // modify-then-delete shows as Deleted) and omits no-op paths automatically.
     let newest_oid = parse_oid(newest_hash)?;
-    let newest_commit = find_commit_or(&repo, newest_oid)?;
+    let replacements = HistoryReplacements::load(&repo)?;
+    let newest_commit = replacements.commit(&repo, newest_oid)?;
     let newest_tree = newest_commit.tree().ok();
 
     let oldest_oid = parse_oid(oldest_hash)?;
-    let oldest_commit = find_commit_or(&repo, oldest_oid)?;
-    let oldest_parent_tree = oldest_commit.parent(0).ok().and_then(|p| p.tree().ok());
+    let oldest_commit = replacements.commit(&repo, oldest_oid)?;
+    let oldest_parent_tree = replacements.parent_tree(&repo, &oldest_commit, 0)?;
 
     let mut stats = DiffStats::default();
     stats.add_diff(&tree_changes(
@@ -132,8 +134,10 @@ pub(super) fn load_commit_diff(
         .field("hash", hash);
     let repo = Repository::open(repo_path).map_err(|e| wrap_git2_error("open repo", e))?;
     let oid = parse_oid(hash)?;
-    let commit = find_commit_or(&repo, oid)?;
-    let (modified_count, added_count, deleted_count, files) = diff_stats(&repo, &commit)?;
+    let replacements = HistoryReplacements::load(&repo)?;
+    let commit = replacements.commit(&repo, oid)?;
+    let (modified_count, added_count, deleted_count, files) =
+        diff_stats(&repo, &replacements, oid, &commit)?;
     span.finish_with("files", files.len());
     Ok(CommitDiffResult {
         commit_idx,
@@ -147,17 +151,19 @@ pub(super) fn load_commit_diff(
 
 fn diff_stats(
     repo: &Repository,
+    replacements: &HistoryReplacements,
+    oid: git2::Oid,
     commit: &git2::Commit,
 ) -> Result<(u32, u32, u32, Vec<ChangedFile>), GitError> {
     let tree = commit
         .tree()
         .map_err(|e| wrap_git2_error("read commit tree", e))?;
-    let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
+    let parent_tree = replacements.parent_tree(repo, commit, 0)?;
     let mut stats = DiffStats::default();
     stats.add_diff(&tree_changes(repo, parent_tree.as_ref(), Some(&tree))?);
 
-    if is_current_stash_commit(repo, commit.id()) {
-        if let Some(untracked_tree) = commit.parent(2).ok().and_then(|p| p.tree().ok()) {
+    if is_current_stash_commit(repo, oid) {
+        if let Some(untracked_tree) = replacements.parent_tree(repo, commit, 2)? {
             if let Ok(untracked_diff) = repo.diff_tree_to_tree(None, Some(&untracked_tree), None) {
                 let present: std::collections::HashSet<_> =
                     stats.files.iter().map(|f| f.path.clone()).collect();

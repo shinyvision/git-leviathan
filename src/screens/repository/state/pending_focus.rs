@@ -5,6 +5,6 @@
 
 #[derive(Debug, Clone)]
 pub(in crate::screens::repository) enum PendingFocus {
-    Stash { hash: String },
+    Stash { key: String },
     Commit { hash: String },
 }
