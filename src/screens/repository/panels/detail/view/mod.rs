@@ -160,6 +160,26 @@ fn detail_panel_content(screen: DetailViewModel<'_>) -> Element<'_, Message> {
     };
 
     if commit.kind == CommitKind::Dirty {
+        if let Some(reason) = screen
+            .commit_diff_state
+            .and_then(|d| d.status_error.as_deref())
+        {
+            return container(
+                column![
+                    text("Working tree status unavailable").size(theme::FONT_LG),
+                    text(reason).size(theme::FONT_SM)
+                ]
+                .spacing(8),
+            )
+            .padding(12)
+            .width(match orientation {
+                DetailOrientation::Vertical => Length::Fixed(width),
+                DetailOrientation::Horizontal => Length::Fill,
+            })
+            .height(Length::Fill)
+            .style(style::panel_container)
+            .into();
+        }
         return match orientation {
             DetailOrientation::Vertical => dirty_detail_panel_content(screen, commit),
             DetailOrientation::Horizontal => dirty_detail_panel_content_horizontal(screen, commit),

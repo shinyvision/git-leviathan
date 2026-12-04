@@ -59,6 +59,7 @@ pub fn compute_signature(snapshot: &RepoSnapshot) -> ProjectionSignature {
     snapshot.dirty.is_some().hash(&mut h);
     if let Some(d) = &snapshot.dirty {
         d.operation.hash(&mut h);
+        d.status_error.hash(&mut h);
         d.conflicted_files.len().hash(&mut h);
         d.staged_files.len().hash(&mut h);
         d.unstaged_files.len().hash(&mut h);
@@ -555,6 +556,7 @@ fn project_stash_commit(snapshot: &CommitSnapshot, stash_index: usize) -> Commit
 
 fn project_dirty_commit(snapshot: DirtySnapshot) -> (Commit, CommitDiffState) {
     let DirtySnapshot {
+        status_error,
         operation,
         conflicted_files,
         staged_files,
@@ -583,7 +585,8 @@ fn project_dirty_commit(snapshot: DirtySnapshot) -> (Commit, CommitDiffState) {
     // Dirty commits get their file list from the working-tree snapshot
     // itself, not from `load_commit_diff`, so the "diff" is already
     // resolved at projection time.
-    let diff = CommitDiffState::from_dirty(files);
+    let mut diff = CommitDiffState::from_dirty(files);
+    diff.status_error = status_error;
     (commit, diff)
 }
 
@@ -1554,6 +1557,7 @@ mod tests {
             commits: vec![commit(head_hash, &[], "head commit")],
             refs: vec![],
             dirty: Some(DirtySnapshot {
+                status_error: None,
                 operation: crate::core::WorkingTreeOperation::None,
                 conflicted_files: vec![],
                 staged_files: vec![ChangedFile {
@@ -1632,6 +1636,7 @@ mod tests {
                 },
             ],
             dirty: Some(DirtySnapshot {
+                status_error: None,
                 operation: crate::core::WorkingTreeOperation::None,
                 conflicted_files: vec![],
                 staged_files: vec![ChangedFile {
@@ -1691,6 +1696,7 @@ mod tests {
                 },
             ],
             dirty: Some(DirtySnapshot {
+                status_error: None,
                 operation: crate::core::WorkingTreeOperation::Merge,
                 conflicted_files: vec![ChangedFile {
                     path: "conflicted.txt".to_string(),
@@ -1890,6 +1896,7 @@ mod tests {
                 upstream_ref: None,
             }],
             dirty: Some(DirtySnapshot {
+                status_error: None,
                 operation: crate::core::WorkingTreeOperation::None,
                 conflicted_files: vec![],
                 staged_files: vec![ChangedFile {

@@ -372,6 +372,7 @@ mod tests {
 
     fn dirty(staged: Vec<&str>, unstaged: Vec<&str>) -> DirtySnapshot {
         DirtySnapshot {
+            status_error: None,
             operation: crate::core::WorkingTreeOperation::None,
             conflicted_files: vec![],
             staged_files: staged

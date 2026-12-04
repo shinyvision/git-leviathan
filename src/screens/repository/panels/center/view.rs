@@ -374,6 +374,9 @@ fn dirty_message_row<'a>(
     diff_state: Option<&'a CommitDiffState>,
     editor_content: &'a text_editor::Content,
 ) -> iced::widget::Row<'a, Message> {
+    if diff_state.is_some_and(|d| d.status_error.is_some()) {
+        return row![text("Working tree status unavailable").size(theme::FONT_SM)];
+    }
     let modified_count = diff_state.map(|d| d.modified_count).unwrap_or(0);
     let added_count = diff_state.map(|d| d.added_count).unwrap_or(0);
     let deleted_count = diff_state.map(|d| d.deleted_count).unwrap_or(0);

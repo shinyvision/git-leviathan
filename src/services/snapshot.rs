@@ -76,6 +76,7 @@ pub struct StashSnapshot {
 
 #[derive(Debug, Clone)]
 pub struct DirtySnapshot {
+    pub status_error: Option<String>,
     pub operation: crate::core::WorkingTreeOperation,
     pub conflicted_files: Vec<ChangedFile>,
     pub staged_files: Vec<ChangedFile>,
@@ -85,7 +86,9 @@ pub struct DirtySnapshot {
 
 impl DirtySnapshot {
     pub fn needs_working_tree_row(&self) -> bool {
-        self.operation != crate::core::WorkingTreeOperation::None || self.has_changes()
+        self.status_error.is_some()
+            || self.operation != crate::core::WorkingTreeOperation::None
+            || self.has_changes()
     }
 
     pub fn has_changes(&self) -> bool {

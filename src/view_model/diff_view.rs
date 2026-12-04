@@ -11,6 +11,7 @@ pub struct CommitDiffState {
     /// changes" — e.g. a merge commit whose first-parent tree equals the
     /// merge tree, which would otherwise loop forever showing "Loading files…".
     pub diff_loaded: bool,
+    pub status_error: Option<String>,
     pub modified_count: u32,
     pub renamed_count: u32,
     pub added_count: u32,

@@ -12,10 +12,27 @@ use super::rebase;
 use super::GitService;
 
 pub(super) fn load_dirty_snapshot(service: &GitService) -> Option<DirtySnapshot> {
+    match read_dirty_snapshot(service) {
+        Ok(dirty) => dirty,
+        Err(error) => Some(DirtySnapshot {
+            status_error: Some(error.to_string()),
+            operation: operation_for_repo(&service.repo),
+            conflicted_files: vec![],
+            staged_files: vec![],
+            unstaged_files: vec![],
+            parent_hashes: dirty_parent_hashes(service),
+        }),
+    }
+}
+
+fn read_dirty_snapshot(service: &GitService) -> Result<Option<DirtySnapshot>, GitError> {
+    if service.repo.is_bare() {
+        return Ok(None);
+    }
     let mut conflicted_files = Vec::new();
     let mut staged_files = Vec::new();
     let mut unstaged_files = Vec::new();
-    for entry in native_status(&service.repo, true).ok()? {
+    for entry in native_status(&service.repo, true)? {
         if entry.conflicted() {
             conflicted_files.push(ChangedFile {
                 path: entry.path,
@@ -41,13 +58,14 @@ pub(super) fn load_dirty_snapshot(service: &GitService) -> Option<DirtySnapshot>
     unstaged_files.sort_by(|left, right| left.path.cmp(&right.path));
 
     let snapshot = DirtySnapshot {
+        status_error: None,
         operation: operation_for_repo(&service.repo),
         conflicted_files,
         staged_files,
         unstaged_files,
         parent_hashes: dirty_parent_hashes(service),
     };
-    snapshot.needs_working_tree_row().then_some(snapshot)
+    Ok(snapshot.needs_working_tree_row().then_some(snapshot))
 }
 
 struct StatusRecord {
@@ -247,7 +265,7 @@ pub(super) fn commit_dirty_changes(
         ));
     }
 
-    let dirty = load_dirty_snapshot(service)
+    let dirty = read_dirty_snapshot(service)?
         .ok_or_else(|| GitError::Other("there are no changes to commit".to_string()))?;
     if dirty.operation == WorkingTreeOperation::Rebase {
         return Err(GitError::Other(
@@ -376,7 +394,7 @@ fn overlaps_other_rows(
 pub(super) fn stage_all_dirty_changes(service: &mut GitService) -> Result<(), GitError> {
     if super::helpers::index_has_conflicts(&service.repo) {
         // Only explicit resolution actions may remove unmerged entries.
-        let dirty = load_dirty_snapshot(service)
+        let dirty = read_dirty_snapshot(service)?
             .ok_or_else(|| GitError::Other("could not inspect unstaged files".into()))?;
         let paths = dirty
             .unstaged_files
@@ -448,15 +466,30 @@ fn path_input(paths: &[String]) -> Result<Vec<u8>, GitError> {
 }
 
 pub(super) fn unstage_all_dirty_changes(service: &mut GitService) -> Result<(), GitError> {
-    let Some(dirty) = load_dirty_snapshot(service) else {
-        return Ok(());
-    };
-    let paths = dirty
-        .staged_files
-        .into_iter()
-        .map(|file| file.path)
+    // Reading the cached diff needs no working-tree clean filters. Unstage
+    // both sides of renames and preserve any unmerged entries.
+    let output = spawn_git_command(
+        &command_dir(&service.repo)?,
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=ACDMRT",
+            "-z",
+        ],
+        "read staged paths",
+    )?;
+    if !output.status.success() {
+        return Err(GitError::Other(process_output_detail(&output)));
+    }
+    let paths = output
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(super::paths::from_bytes)
         .collect::<Vec<_>>();
-    unstage_files(service, &paths)
+    update_index_paths(service, &["reset", "--quiet", "--no-refresh"], &paths)
 }
 
 pub(super) fn restore_index_file(
@@ -813,10 +846,26 @@ pub(super) fn discard_all_dirty_changes(service: &mut GitService) -> Result<(), 
         .into_iter()
         .map(|r| super::paths::native(r.path.trim_end_matches('/')))
         .collect();
+    // Only check out files actually reported by Git. A whole-tree hard
+    // reset can erase local edits hidden by assume-unchanged or skip-worktree.
+    let mut restore = Vec::new();
     paths.sort();
     paths.dedup();
     let mut roots = std::collections::BTreeSet::new();
     for path in paths {
+        let kind = tree
+            .as_ref()
+            .and_then(|t| t.get_path(&path).ok())
+            .and_then(|e| e.kind());
+        let directory = workdir
+            .join(&path)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir());
+        if kind == Some(git2::ObjectType::Blob)
+            || (kind == Some(git2::ObjectType::Commit) && !directory)
+        {
+            restore.push(super::paths::display(&path));
+        }
         // A replaced parent covers its descendants. Never follow a worktree
         // symlink, including when a tracked descendant is reported deleted.
         if path.ancestors().skip(1).any(|p| {
@@ -828,17 +877,7 @@ pub(super) fn discard_all_dirty_changes(service: &mut GitService) -> Result<(), 
         }) {
             continue;
         }
-        let kind = tree
-            .as_ref()
-            .and_then(|t| t.get_path(&path).ok())
-            .and_then(|e| e.kind());
-        if kind == Some(git2::ObjectType::Commit)
-            || (workdir
-                .join(&path)
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_dir())
-                && kind != Some(git2::ObjectType::Blob))
-        {
+        if directory && kind != Some(git2::ObjectType::Blob) {
             continue;
         }
         roots.insert(path);
@@ -854,7 +893,23 @@ pub(super) fn discard_all_dirty_changes(service: &mut GitService) -> Result<(), 
         },
         || {
             let args: &[&str] = if tree.is_some() {
-                &["reset", "--hard", "--no-recurse-submodules", "HEAD"]
+                update_index_paths(
+                    service,
+                    &[
+                        "restore",
+                        "--worktree",
+                        "--source=HEAD",
+                        "--no-recurse-submodules",
+                    ],
+                    &restore,
+                )?;
+                &[
+                    "reset",
+                    "--mixed",
+                    "--no-refresh",
+                    "--no-recurse-submodules",
+                    "HEAD",
+                ]
             } else {
                 &["read-tree", "--empty"]
             };
@@ -1012,6 +1067,108 @@ fn merge_head_oids(service: &GitService) -> Result<Vec<Oid>, GitError> {
 mod tests {
     use super::*;
     use crate::services::test_support::{commit_all, init_test_repo, write_file};
+
+    #[cfg(unix)]
+    #[test]
+    fn required_filter_status_failure_remains_visible_and_unstage_all_reads_the_index() {
+        let (temp, repo) = init_test_repo("status_unavailable");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        write_file(&temp.path, ".gitattributes", "tracked.txt filter=demo\n");
+        commit_all(&repo, "configure filter");
+        write_file(&temp.path, "other", "unrelated staged change");
+        service.stage_file("other").unwrap();
+        let mut config = repo.config().unwrap();
+        config.set_str("filter.demo.clean", "false").unwrap();
+        config.set_bool("filter.demo.required", true).unwrap();
+        write_file(&temp.path, "tracked.txt", "edit\n");
+        let dirty = service.load_repo(10).dirty.unwrap();
+        assert!(dirty.status_error.unwrap().contains("clean filter"));
+        assert!(service
+            .commit_dirty_changes("draft", "")
+            .unwrap_err()
+            .to_string()
+            .contains("clean filter"));
+        let cached = || {
+            let out = spawn_git_command(
+                temp.path_str(),
+                &["diff", "--cached", "--name-only"],
+                "read staging",
+            )
+            .unwrap();
+            assert!(out.status.success());
+            out.stdout
+        };
+        // Git may recheck racy-clean entries when it writes the index.
+        // Its refusal must reach the caller with the staged change intact.
+        match service.unstage_all_dirty_changes() {
+            Ok(()) => assert!(cached().is_empty()),
+            Err(e) => {
+                assert!(e.to_string().contains("clean filter"));
+                assert_eq!(cached(), b"other\n");
+            }
+        }
+        config.set_str("filter.demo.clean", "cat").unwrap();
+        service.unstage_all_dirty_changes().unwrap();
+        assert!(cached().is_empty());
+        let dirty = service.load_repo(10).dirty.unwrap();
+        assert!(dirty.status_error.is_none());
+        assert_eq!(dirty.unstaged_files.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bulk_discard_protects_hidden_edits_and_retries_file_to_submodule_restoration() {
+        let (temp, repo) = init_test_repo("discard_hidden_and_gitlink");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let git = |args: &[&str]| {
+            let out = spawn_git_command(temp.path_str(), args, "fixture").unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        write_file(&temp.path, "hidden", "base");
+        write_file(&temp.path, ".gitattributes", "tracked.txt filter=demo\n");
+        let id = commit_all(&repo, "configure fixture");
+        git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{id},a-module"),
+        ]);
+        crate::services::test_support::configure_test_signature(&repo);
+        git(&["commit", "-qm", "add gitlink"]);
+        git(&["update-index", "--assume-unchanged", "hidden"]);
+        let mut config = repo.config().unwrap();
+        config.set_str("filter.demo.clean", "cat").unwrap();
+        config.set_str("filter.demo.smudge", "false").unwrap();
+        config.set_bool("filter.demo.required", true).unwrap();
+        write_file(&temp.path, "hidden", "hidden draft");
+        write_file(&temp.path, "a-module", "replacement draft");
+        write_file(&temp.path, "tracked.txt", "visible edit");
+        assert!(service.discard_all_dirty_changes().is_err());
+        assert_eq!(
+            std::fs::read(temp.path.join("hidden")).unwrap(),
+            b"hidden draft"
+        );
+        assert_eq!(
+            std::fs::read(temp.path.join("a-module")).unwrap(),
+            b"replacement draft"
+        );
+        assert_eq!(
+            std::fs::read(temp.path.join("tracked.txt")).unwrap(),
+            b"visible edit"
+        );
+        config.set_str("filter.demo.smudge", "cat").unwrap();
+        service.discard_all_dirty_changes().unwrap();
+        assert_eq!(
+            std::fs::read(temp.path.join("hidden")).unwrap(),
+            b"hidden draft"
+        );
+        assert!(temp.path.join("a-module").is_dir());
+        assert!(service.load_dirty_snapshot().is_none());
+    }
 
     #[test]
     fn renames_show_the_actual_index_and_worktree_paths_and_stage_both_sides() {
