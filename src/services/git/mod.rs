@@ -22,6 +22,7 @@ mod rebase;
 mod refs;
 mod remote_refs;
 mod remotes;
+pub(crate) mod repository_env;
 mod revert;
 mod reword;
 mod rewrite;
@@ -619,7 +620,7 @@ mod tests {
     use crate::services::test_support::{
         add_remote, checkout_branch_for_setup, commit_all, configure_test_signature, create_branch,
         create_remote_tracking_branch, fetch_remote, init_bare_test_repo, init_test_repo,
-        push_refspec, stash_names, write_file,
+        push_refspec, rerun_test_in_own_process, stash_names, write_file,
     };
     use std::{fs, path::Path};
 
@@ -763,22 +764,12 @@ mod tests {
         let other_index = other_repo.path().join("index");
         let before = fs::read(&other_index).unwrap();
         // Isolate environment changes from concurrently running tests.
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "staging_uses_selected_repository_despite_inherited_git_paths",
-                "--nocapture",
-            ])
-            .env(CHILD_REPO, &selected.path)
-            .env("GIT_DIR", other_repo.path())
-            .env("GIT_WORK_TREE", &other.path)
-            .env("GIT_INDEX_FILE", &other_index)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        rerun_test_in_own_process([
+            (CHILD_REPO, selected.path.as_os_str()),
+            ("GIT_DIR", other_repo.path().as_os_str()),
+            ("GIT_WORK_TREE", other.path.as_os_str()),
+            ("GIT_INDEX_FILE", other_index.as_os_str()),
+        ]);
         let mut index = selected_repo.index().unwrap();
         index.read(true).unwrap();
         assert!(index.get_path(Path::new("selected.txt"), 0).is_some());

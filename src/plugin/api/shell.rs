@@ -16,6 +16,7 @@ use crate::plugin::async_jobs::{
 };
 use crate::plugin::capabilities::CapabilityGuard;
 use crate::plugin::resources::{GenerationId, PluginId, PluginResourceKind, ResourceLedger};
+use crate::services::git::repository_env::clear_inherited_location;
 use crate::utils::configure_background_command;
 
 const DEFAULT_OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
@@ -484,6 +485,9 @@ fn run_command(
     for (key, value) in &spec.env {
         command.env(key, value);
     }
+    // `git` run by a plugin works on the folder the plugin names, not on the
+    // repository Leviathan's launcher pointed at. Values from `spec.env` stay.
+    clear_inherited_location(&mut command);
 
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -740,5 +744,50 @@ mod tests {
         let lua = Lua::new();
         let err = parse_run_spec(LuaValue::String(lua.create_string(" ").unwrap())).unwrap_err();
         assert!(err.contains("must not be empty"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_works_on_the_named_folder_despite_inherited_git_paths() {
+        use crate::services::test_support::{init_test_repo, rerun_test_in_own_process};
+
+        // Set in the copy of this test that inherits another repository.
+        const INHERITED: &str = "GIT_LEVIATHAN_TEST_SHELL_INHERITS_GIT_DIR";
+        if std::env::var_os(INHERITED).is_none() {
+            let (launcher, launcher_repo) = init_test_repo("shell_launcher_repo");
+            rerun_test_in_own_process([
+                (INHERITED, std::ffi::OsStr::new("1")),
+                ("GIT_DIR", launcher_repo.path().as_os_str()),
+                ("GIT_WORK_TREE", launcher.path.as_os_str()),
+                (
+                    "GIT_INDEX_FILE",
+                    launcher_repo.path().join("index").as_os_str(),
+                ),
+            ]);
+            return;
+        }
+
+        let (selected, selected_repo) = init_test_repo("shell_selected_repo");
+        let spec = ShellRunSpec {
+            command: "git rev-parse --absolute-git-dir".to_string(),
+            cwd: Some(selected.path.clone()),
+            env: Vec::new(),
+            input: None,
+            timeout_ms: Some(30_000),
+            max_output_bytes: DEFAULT_OUTPUT_LIMIT,
+            ansi: false,
+        };
+        let sh = resolve_executable("sh").expect("sh should be installed");
+        let JobOutcome::Ok(result) =
+            run_command(named_shell_target("sh"), sh, spec, CancellationToken::new())
+        else {
+            panic!("git rev-parse did not run");
+        };
+        assert_eq!(result["success"], true, "{}", result["combined"]);
+        let reported = Path::new(result["stdout"].as_str().unwrap().trim());
+        assert_eq!(
+            reported.canonicalize().unwrap(),
+            selected_repo.path().canonicalize().unwrap()
+        );
     }
 }

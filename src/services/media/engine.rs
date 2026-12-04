@@ -845,21 +845,10 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let config = dir.path().join("asound.conf");
             std::fs::write(&config, "# No default PCM yet\n").unwrap();
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    std::thread::current().name().unwrap(),
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env("ALSA_CONFIG_PATH", &config)
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
+            crate::services::test_support::rerun_test_in_own_process([
+                (CHILD, std::ffi::OsStr::new("1")),
+                ("ALSA_CONFIG_PATH", config.as_os_str()),
+            ]);
             return;
         }
 

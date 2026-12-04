@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::repository_env::clear_inherited_location;
 use crate::services::git_error::GitError;
 use crate::utils::configure_background_command;
 
@@ -139,28 +140,9 @@ pub(super) fn run_git_command(
 }
 
 fn configure_git_process(command: &mut Command) -> &mut Command {
-    // The selected tab supplies the repository. A launcher or parent Git
-    // hook may export paths to a completely different worktree and index.
-    // Keep overrides set by this operation, such as a private preview index.
-    for key in [
-        "GIT_DIR",
-        "GIT_COMMON_DIR",
-        "GIT_WORK_TREE",
-        "GIT_IMPLICIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_QUARANTINE_PATH",
-        "GIT_SHALLOW_FILE",
-        "GIT_GRAFT_FILE",
-        "GIT_NAMESPACE",
-        "GIT_PREFIX",
-        "GIT_CONFIG",
-    ] {
-        if !command.get_envs().any(|(name, _)| name == key) {
-            command.env_remove(key);
-        }
-    }
+    // The selected tab supplies the repository, not whatever repository a
+    // launcher or parent Git hook exported.
+    clear_inherited_location(command);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
 use crate::plugin::resources::{GenerationId, PluginId};
+use crate::services::git::repository_env::LOCATION_VARS;
 
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COLS: u16 = 80;
@@ -94,6 +95,29 @@ pub struct TerminalCell {
     pub inverse: bool,
 }
 
+/// The program a terminal session runs, in the folder and environment the
+/// plugin asked for.
+fn command_for(spec: &TerminalOpenSpec) -> CommandBuilder {
+    let mut command = CommandBuilder::new(&spec.executable);
+    if let Some(cwd) = &spec.cwd {
+        command.cwd(cwd);
+    }
+    // `git` typed in the terminal works on the folder it opened in, not on the
+    // repository Leviathan's launcher pointed at. The plugin can still set
+    // these itself through `spec.env`.
+    for key in LOCATION_VARS {
+        command.env_remove(key);
+    }
+    command.env("TERM", "xterm-256color");
+    command.env("COLORTERM", "truecolor");
+    command.env("CLICOLOR", "1");
+    command.env("FORCE_COLOR", "1");
+    for (key, value) in &spec.env {
+        command.env(key, value);
+    }
+    command
+}
+
 pub fn registry() -> &'static TerminalRegistry {
     static REGISTRY: OnceLock<TerminalRegistry> = OnceLock::new();
     REGISTRY.get_or_init(TerminalRegistry::default)
@@ -111,20 +135,9 @@ impl TerminalRegistry {
         };
         let pty_system = native_pty_system();
         let pair = pty_system.openpty(size).map_err(|e| e.to_string())?;
-        let mut command = CommandBuilder::new(&spec.executable);
-        if let Some(cwd) = &spec.cwd {
-            command.cwd(cwd);
-        }
-        command.env("TERM", "xterm-256color");
-        command.env("COLORTERM", "truecolor");
-        command.env("CLICOLOR", "1");
-        command.env("FORCE_COLOR", "1");
-        for (key, value) in &spec.env {
-            command.env(key, value);
-        }
         let child = pair
             .slave
-            .spawn_command(command)
+            .spawn_command(command_for(&spec))
             .map_err(|e| format!("failed to spawn {}: {e}", spec.name))?;
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
@@ -390,5 +403,48 @@ impl TerminalRegistry {
             .sessions
             .get(&id)
             .is_some_and(|session| session.parser.screen().application_cursor())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::test_support::rerun_test_in_own_process;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn terminal_drops_inherited_git_paths_and_keeps_the_plugins_own() {
+        // Set in the copy of this test that inherits another repository.
+        const INHERITED: &str = "GIT_LEVIATHAN_TEST_TERMINAL_INHERITS_GIT_DIR";
+        if std::env::var_os(INHERITED).is_none() {
+            rerun_test_in_own_process([
+                (INHERITED, "1"),
+                ("GIT_DIR", "/launcher/.git"),
+                ("GIT_WORK_TREE", "/launcher"),
+                ("GIT_INDEX_FILE", "/launcher/.git/index"),
+            ]);
+            return;
+        }
+
+        let command = command_for(&TerminalOpenSpec {
+            plugin_id: PluginId::new("terminal-test"),
+            generation_id: GenerationId::new(1),
+            name: "shell".to_string(),
+            executable: PathBuf::from("sh"),
+            cwd: Some(PathBuf::from("/selected")),
+            env: vec![(
+                "GIT_INDEX_FILE".to_string(),
+                "/selected/preview-index".to_string(),
+            )],
+            rows: None,
+            cols: None,
+        });
+
+        assert_eq!(command.get_env("GIT_DIR"), None);
+        assert_eq!(command.get_env("GIT_WORK_TREE"), None);
+        assert_eq!(
+            command.get_env("GIT_INDEX_FILE"),
+            Some(OsStr::new("/selected/preview-index"))
+        );
     }
 }

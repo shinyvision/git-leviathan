@@ -1,9 +1,39 @@
 use git2::{build::CheckoutBuilder, IndexAddOption, Repository, RepositoryInitOptions};
 use std::{
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+/// Runs the calling test again in a process of its own with `envs` added to
+/// its environment, and fails if that run fails. For tests of process-wide
+/// state, such as inherited environment variables or audio devices, that must
+/// not leak into tests running alongside. The test tells the two runs apart
+/// by a marker variable it puts in `envs`.
+pub(crate) fn rerun_test_in_own_process<K, V>(envs: impl IntoIterator<Item = (K, V)>)
+where
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    let test = std::thread::current()
+        .name()
+        .expect("libtest runs each test on a thread named after it")
+        .to_owned();
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args(["--exact", &test, "--nocapture"])
+        .envs(envs)
+        .output()
+        .expect("failed to start the test in its own process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}{stderr}");
+    // A filter that matches no test runs nothing and still succeeds.
+    assert!(
+        stdout.contains("running 1 test"),
+        "{test} did not run in its own process:\n{stdout}{stderr}"
+    );
+}
 
 pub(crate) struct TempRepo {
     pub(crate) path: PathBuf,
