@@ -21,34 +21,56 @@ pub(super) fn load_dirty_snapshot(service: &GitService) -> Option<DirtySnapshot>
         .renames_head_to_index(true)
         .renames_index_to_workdir(true);
 
-    let statuses = service.repo.statuses(Some(&mut options)).ok()?;
     let mut conflicted_files = Vec::new();
     let mut staged_files = Vec::new();
     let mut unstaged_files = Vec::new();
-
-    for entry in statuses.iter() {
-        let status = entry.status();
-        if status.is_conflicted() {
-            conflicted_files.push(ChangedFile {
-                path: status_path(&entry, StatusShow::IndexAndWorkdir),
-                kind: ChangeKind::Modified,
-            });
-            continue;
+    if super::helpers::sparse_checkout(&service.repo) {
+        for entry in native_status(&service.repo, true).ok()? {
+            if entry.conflicted() {
+                conflicted_files.push(ChangedFile {
+                    path: entry.path,
+                    kind: ChangeKind::Modified,
+                });
+            } else {
+                if let Some(kind) = entry.kind(true) {
+                    staged_files.push(ChangedFile {
+                        path: entry.path.clone(),
+                        kind,
+                    });
+                }
+                if let Some(kind) = entry.kind(false) {
+                    unstaged_files.push(ChangedFile {
+                        path: entry.path,
+                        kind,
+                    });
+                }
+            }
         }
-        if let Some(kind) = staged_change_kind(status) {
-            staged_files.push(ChangedFile {
-                path: status_path(&entry, StatusShow::Index),
-                kind,
-            });
-        }
-        if let Some(kind) = unstaged_change_kind(status) {
-            unstaged_files.push(ChangedFile {
-                path: status_path(&entry, StatusShow::Workdir),
-                kind,
-            });
+    } else {
+        let statuses = service.repo.statuses(Some(&mut options)).ok()?;
+        for entry in statuses.iter() {
+            let status = entry.status();
+            if status.is_conflicted() {
+                conflicted_files.push(ChangedFile {
+                    path: status_path(&entry, StatusShow::IndexAndWorkdir),
+                    kind: ChangeKind::Modified,
+                });
+                continue;
+            }
+            if let Some(kind) = staged_change_kind(status) {
+                staged_files.push(ChangedFile {
+                    path: status_path(&entry, StatusShow::Index),
+                    kind,
+                });
+            }
+            if let Some(kind) = unstaged_change_kind(status) {
+                unstaged_files.push(ChangedFile {
+                    path: status_path(&entry, StatusShow::Workdir),
+                    kind,
+                });
+            }
         }
     }
-
     conflicted_files.sort_by(|left, right| left.path.cmp(&right.path));
     staged_files.sort_by(|left, right| left.path.cmp(&right.path));
     unstaged_files.sort_by(|left, right| left.path.cmp(&right.path));
@@ -61,6 +83,65 @@ pub(super) fn load_dirty_snapshot(service: &GitService) -> Option<DirtySnapshot>
         parent_hashes: dirty_parent_hashes(service),
     };
     snapshot.needs_working_tree_row().then_some(snapshot)
+}
+
+struct StatusRecord {
+    xy: [u8; 2],
+    path: String,
+    from: Option<String>,
+}
+
+impl StatusRecord {
+    fn conflicted(&self) -> bool {
+        self.xy.contains(&b'U') || self.xy == *b"AA" || self.xy == *b"DD"
+    }
+
+    fn kind(&self, staged: bool) -> Option<ChangeKind> {
+        if self.xy == *b"??" {
+            return (!staged).then_some(ChangeKind::Added);
+        }
+        match self.xy[if staged { 0 } else { 1 }] {
+            b'A' | b'C' => Some(ChangeKind::Added),
+            b'D' => Some(ChangeKind::Deleted),
+            b'R' => Some(ChangeKind::Renamed),
+            b'M' | b'T' => Some(ChangeKind::Modified),
+            _ => None,
+        }
+    }
+}
+
+fn native_status(repo: &git2::Repository, renames: bool) -> Result<Vec<StatusRecord>, GitError> {
+    let output = spawn_git_command(
+        &command_dir(repo)?,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            if renames { "--renames" } else { "--no-renames" },
+        ],
+        "read file status",
+    )?;
+    if !output.status.success() {
+        return Err(GitError::Other(process_output_detail(&output)));
+    }
+    let mut records = Vec::new();
+    let mut fields = output.stdout.split(|b| *b == 0);
+    while let Some(row) = fields.next().filter(|row| row.len() >= 4) {
+        let xy = [row[0], row[1]];
+        let from = if xy.iter().any(|c| matches!(c, b'R' | b'C')) {
+            fields.next().map(super::paths::from_bytes)
+        } else {
+            None
+        };
+        records.push(StatusRecord {
+            xy,
+            path: super::paths::from_bytes(&row[3..]),
+            from,
+        });
+    }
+    Ok(records)
 }
 
 pub(super) fn operation_for_repo(repo: &git2::Repository) -> WorkingTreeOperation {
@@ -152,35 +233,89 @@ pub(super) fn stage_file(service: &mut GitService, path: &str) -> Result<(), Git
 }
 
 pub(super) fn stage_files(service: &GitService, paths: &[String]) -> Result<(), GitError> {
-    let paths = expand_rename_sources(&service.repo, paths.to_vec(), StatusShow::Workdir)?;
+    let mut paths = expand_rename_sources(&service.repo, paths.to_vec(), StatusShow::Workdir)?;
+    let dir = service
+        .repo
+        .workdir()
+        .ok_or_else(|| GitError::Other("repository has no working tree".into()))?;
+    if paths.is_empty() {
+        return Ok(());
+    }
+    if overlaps_other_rows(&service.repo, &paths, false)? {
+        // Remove individually selected deletions first. Without --replace,
+        // update-index rejects additions that would evict other index paths.
+        paths.sort_by_key(|name| {
+            dir.join(super::paths::native(name))
+                .symlink_metadata()
+                .is_ok_and(|m| !m.is_dir())
+        });
+        let mut check = std::process::Command::new("git");
+        check
+            .current_dir(dir)
+            .args(["check-ignore", "-z", "--stdin"]);
+        let ignored = spawn_program(check, &path_input(&paths)?, "inspect selected files")?;
+        match ignored.status.code() {
+            Some(0) => return Err(GitError::Other("selection includes an ignored file".into())),
+            Some(1) => (),
+            _ => return Err(GitError::Other(process_output_detail(&ignored))),
+        }
+        let mut command = std::process::Command::new("git");
+        command
+            .current_dir(dir)
+            .args(["update-index", "--add", "--remove", "-z", "--stdin"]);
+        return run_index_paths(command, &paths);
+    }
     update_index_paths(service, &["add", "--all"], &paths)
 }
 
+/// A literal Git pathspec still matches descendants of the selected path.
+fn overlaps_other_rows(
+    repo: &git2::Repository,
+    names: &[String],
+    staged: bool,
+) -> Result<bool, GitError> {
+    use std::collections::HashSet;
+    let selected: HashSet<_> = names
+        .iter()
+        .map(|name| super::paths::native(name))
+        .collect();
+    let parents: HashSet<_> = selected
+        .iter()
+        .flat_map(|path| path.ancestors().skip(1))
+        .collect();
+    for row in native_status(repo, false)? {
+        if row.kind(staged).is_none() && !row.conflicted() {
+            continue;
+        }
+        let path = super::paths::native(&row.path);
+        let related = parents.contains(path.as_path())
+            || path.ancestors().skip(1).any(|p| selected.contains(p));
+        if related {
+            if staged && !selected.contains(&path) {
+                return Err(GitError::Other(format!(
+                    "select '{}' together with its file/directory replacement to unstage it",
+                    row.path
+                )));
+            }
+            if !staged {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn stage_all_dirty_changes(service: &mut GitService) -> Result<(), GitError> {
-    let mut index = service
-        .repo
-        .index()
-        .map_err(|e| wrap_git2_error("open repository index", e))?;
-    index
-        .read(true)
-        .map_err(|e| wrap_git2_error("read repository index", e))?;
-    if index.has_conflicts() {
-        // The Stage All button belongs to the unstaged section. Only the
-        // explicit resolution actions should remove unmerged index entries.
-        let mut options = StatusOptions::new();
-        options.include_untracked(true).recurse_untracked_dirs(true);
-        let statuses = service
-            .repo
-            .statuses(Some(&mut options))
-            .map_err(|e| wrap_git2_error("inspect unstaged files", e))?;
-        let paths = statuses
-            .iter()
-            .filter(|entry| {
-                !entry.status().is_conflicted() && unstaged_change_kind(entry.status()).is_some()
-            })
-            .map(|entry| status_path(&entry, StatusShow::Workdir))
+    if super::helpers::index_has_conflicts(&service.repo) {
+        // Only explicit resolution actions may remove unmerged entries.
+        let dirty = load_dirty_snapshot(service)
+            .ok_or_else(|| GitError::Other("could not inspect unstaged files".into()))?;
+        let paths = dirty
+            .unstaged_files
+            .into_iter()
+            .map(|file| file.path)
             .collect::<Vec<_>>();
-        return update_index_paths(service, &["add", "--all"], &paths);
+        return stage_files(service, &paths);
     }
     let output = spawn_git_command(
         &command_dir(&service.repo)?,
@@ -200,6 +335,7 @@ pub(super) fn unstage_file(service: &mut GitService, path: &str) -> Result<(), G
 
 pub(super) fn unstage_files(service: &GitService, paths: &[String]) -> Result<(), GitError> {
     let paths = expand_rename_sources(&service.repo, paths.to_vec(), StatusShow::Index)?;
+    overlaps_other_rows(&service.repo, &paths, true)?;
     update_index_paths(service, &["reset", "--quiet"], &paths)
 }
 
@@ -213,26 +349,34 @@ pub(super) fn update_index_paths(
     if paths.is_empty() {
         return Ok(());
     }
-    if paths.iter().any(|p| p.is_empty() || p.contains('\0')) {
-        return Err(GitError::Other("invalid file path".into()));
-    }
     let mut command = std::process::Command::new("git");
     command
         .current_dir(command_dir(&service.repo)?)
         .arg("--literal-pathspecs")
         .args(args)
         .args(["--pathspec-from-file=-", "--pathspec-file-nul"]);
-    let mut input = Vec::new();
-    for path in paths {
-        input.extend_from_slice(&super::paths::bytes(path));
-        input.push(0);
-    }
-    let output = spawn_program(command, &input, "update index paths")?;
+    run_index_paths(command, paths)
+}
+
+fn run_index_paths(command: std::process::Command, paths: &[String]) -> Result<(), GitError> {
+    let output = spawn_program(command, &path_input(paths)?, "update index paths")?;
     if output.status.success() {
         Ok(())
     } else {
         Err(GitError::Other(process_output_detail(&output)))
     }
+}
+
+fn path_input(paths: &[String]) -> Result<Vec<u8>, GitError> {
+    if paths.iter().any(|p| p.is_empty() || p.contains('\0')) {
+        return Err(GitError::Other("invalid file path".into()));
+    }
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(&super::paths::bytes(path));
+        input.push(0);
+    }
+    Ok(input)
 }
 
 pub(super) fn unstage_all_dirty_changes(service: &mut GitService) -> Result<(), GitError> {
@@ -287,9 +431,54 @@ pub(super) fn discard_file(service: &mut GitService, path: &str) -> Result<(), G
         }
     }
     let head = head_object(service)?;
-    update_index_paths(service, &["reset", "--quiet"], &paths)?;
-
     let head_tree = head.as_ref().and_then(|object| object.peel_to_tree().ok());
+    if let Some(workdir) = service.repo.workdir() {
+        for name in &paths {
+            let path = super::paths::native(name);
+            let mut parent = path.parent();
+            while let Some(relative) = parent.filter(|p| !p.as_os_str().is_empty()) {
+                if workdir
+                    .join(relative)
+                    .symlink_metadata()
+                    .is_ok_and(|m| !m.is_dir())
+                {
+                    return Err(GitError::Other(format!(
+                        "move '{}' before restoring '{name}'; it is a separate file",
+                        super::paths::display(relative)
+                    )));
+                }
+                parent = relative.parent();
+            }
+            if workdir
+                .join(&path)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir())
+            {
+                return Err(GitError::Other(format!(
+                    "move directory '{name}' before discarding this file"
+                )));
+            }
+            if workdir.join(&path).symlink_metadata().is_ok() {
+                let mut command = std::process::Command::new("git");
+                command
+                    .current_dir(workdir)
+                    .args(["check-ignore", "-q", "--"])
+                    .arg(&path);
+                let ignored = spawn_program(command, &[], "inspect ignored file")?;
+                match ignored.status.code() {
+                    Some(0) => {
+                        return Err(GitError::Other(format!(
+                            "move ignored file '{name}' before restoring it"
+                        )))
+                    }
+                    Some(1) => (),
+                    _ => return Err(GitError::Other(process_output_detail(&ignored))),
+                }
+            }
+        }
+    }
+    overlaps_other_rows(&service.repo, &paths, true)?;
+    update_index_paths(service, &["reset", "--quiet"], &paths)?;
     for path in &paths {
         let in_head = head_tree
             .as_ref()
@@ -381,29 +570,19 @@ pub(super) fn mark_conflict_resolved(service: &mut GitService, path: &str) -> Re
 }
 
 pub(super) fn mark_all_conflicts_resolved(service: &mut GitService) -> Result<(), GitError> {
-    let mut index = service
-        .repo
-        .index()
-        .map_err(|e| wrap_git2_error("open repository index", e))?;
-    index
-        .read(true)
-        .map_err(|e| wrap_git2_error("read repository index", e))?;
-    let conflicts = index
-        .conflicts()
-        .map_err(|e| wrap_git2_error("read index conflicts", e))?;
     let mut paths = Vec::new();
-    for conflict in conflicts {
-        let conflict = conflict.map_err(|e| wrap_git2_error("read index conflict", e))?;
-        for entry in [conflict.our, conflict.their, conflict.ancestor]
-            .into_iter()
-            .flatten()
-        {
-            paths.push(super::paths::from_bytes(&entry.path));
+    let output = super::helpers::git_files(&service.repo, &["ls-files", "--unmerged", "-z"], &[])?;
+    if !output.status.success() {
+        return Err(GitError::Other(process_output_detail(&output)));
+    }
+    for entry in output.stdout.split(|b| *b == 0) {
+        if let Some(tab) = entry.iter().position(|b| *b == b'\t') {
+            paths.push(super::paths::from_bytes(&entry[tab + 1..]));
         }
     }
     paths.sort_unstable();
     paths.dedup();
-    update_index_paths(service, &["add", "--all"], &paths)
+    stage_files(service, &paths)
 }
 
 pub(super) fn dirty_diff_old_path(
@@ -417,8 +596,7 @@ pub(super) fn dirty_diff_old_path(
             .and_then(|h| h.peel_to_tree().ok())
             .is_some_and(|tree| tree.get_path(&super::paths::native(path)).is_ok())
     } else {
-        repo.index()
-            .is_ok_and(|idx| idx.get_path(&super::paths::native(path), 0).is_some())
+        super::helpers::index_entry(repo, path).is_some()
     };
     if source_exists {
         return Ok(path.to_owned());
@@ -441,6 +619,18 @@ fn expand_rename_sources(
     side: StatusShow,
 ) -> Result<Vec<String>, GitError> {
     if paths.is_empty() {
+        return Ok(paths);
+    }
+    if super::helpers::sparse_checkout(repo) {
+        for entry in native_status(repo, true)? {
+            if entry.kind(matches!(side, StatusShow::Index)) == Some(ChangeKind::Renamed)
+                && paths.contains(&entry.path)
+            {
+                if let Some(old) = entry.from.filter(|old| !paths.contains(old)) {
+                    paths.push(old);
+                }
+            }
+        }
         return Ok(paths);
     }
     let mut options = StatusOptions::new();
@@ -627,6 +817,116 @@ mod tests {
     }
 
     #[test]
+    fn file_directory_replacements_respect_the_selected_rows() {
+        let (temp, repo) = init_test_repo("replacement_rows");
+        write_file(&temp.path, "guide", "original file");
+        commit_all(&repo, "add guide");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        std::fs::remove_file(temp.path.join("guide")).unwrap();
+        for name in ["guide/ready", "guide/later"] {
+            write_file(&temp.path, name, name);
+        }
+        stage_file(&mut service, "guide").unwrap();
+        let dirty = load_dirty_snapshot(&service).unwrap();
+        assert_eq!(dirty.staged_files.len(), 1);
+        assert_eq!(dirty.unstaged_files.len(), 2);
+        assert!(discard_file(&mut service, "guide").is_err());
+        assert_eq!(
+            std::fs::read(temp.path.join("guide/later")).unwrap(),
+            b"guide/later"
+        );
+        stage_all_dirty_changes(&mut service).unwrap();
+        assert!(unstage_file(&mut service, "guide").is_err());
+        assert_eq!(load_dirty_snapshot(&service).unwrap().staged_files.len(), 3);
+        crate::services::test_support::configure_test_signature(&repo);
+        service.commit_dirty_changes("replace file", "").unwrap();
+        std::fs::remove_dir_all(temp.path.join("guide")).unwrap();
+        write_file(&temp.path, "guide", "separate replacement");
+        assert!(stage_file(&mut service, "guide").is_err());
+        assert!(load_dirty_snapshot(&service)
+            .unwrap()
+            .staged_files
+            .is_empty());
+        stage_file(&mut service, "guide/ready").unwrap();
+        assert!(discard_file(&mut service, "guide/ready").is_err());
+        assert_eq!(
+            std::fs::read(temp.path.join("guide")).unwrap(),
+            b"separate replacement"
+        );
+        stage_files(&service, &["guide".into(), "guide/later".into()]).unwrap();
+        assert!(load_dirty_snapshot(&service)
+            .unwrap()
+            .unstaged_files
+            .is_empty());
+    }
+
+    #[test]
+    fn ignored_replacement_survives_single_discard() {
+        let (temp, _) = init_test_repo("ignored_single_discard");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let output = spawn_git_command(
+            temp.path_str(),
+            &["rm", "--cached", "tracked.txt"],
+            "prepare",
+        )
+        .unwrap();
+        assert!(output.status.success());
+        write_file(&temp.path, ".git/info/exclude", "tracked.txt\n");
+        write_file(&temp.path, "tracked.txt", "private draft");
+        assert!(discard_file(&mut service, "tracked.txt").is_err());
+        assert_eq!(
+            std::fs::read(temp.path.join("tracked.txt")).unwrap(),
+            b"private draft"
+        );
+        assert_eq!(load_dirty_snapshot(&service).unwrap().staged_files.len(), 1);
+    }
+
+    #[test]
+    fn sparse_worktree_round_trip_matches_git_with_either_index_format() {
+        for index_mode in ["--sparse-index", "--no-sparse-index"] {
+            let (temp, repo) = init_test_repo("sparse_roundtrip");
+            write_file(&temp.path, "kept/file", "old\n");
+            write_file(&temp.path, "hidden/file", "excluded\n");
+            commit_all(&repo, "nested");
+            for args in [
+                vec!["sparse-checkout", "init", "--cone", index_mode],
+                vec!["sparse-checkout", "set", "kept"],
+            ] {
+                assert!(
+                    spawn_git_command(temp.path_str(), &args, "prepare sparse checkout")
+                        .unwrap()
+                        .status
+                        .success()
+                );
+            }
+            let mut service = GitService::open(temp.path_str()).unwrap();
+            assert!(load_dirty_snapshot(&service).is_none());
+            write_file(&temp.path, "kept/file", "new\n");
+            write_file(&temp.path, "kept/new", "addition\n");
+            assert_eq!(
+                load_dirty_snapshot(&service).unwrap().unstaged_files.len(),
+                2
+            );
+            let d = service.load_working_tree_diff("kept/new", false).unwrap();
+            assert!(d.lines.iter().any(|l| l.content == "addition"));
+            let d = service.load_working_tree_diff("kept/file", false).unwrap();
+            assert!(d.lines.iter().any(|l| l.content == "old"));
+            stage_all_dirty_changes(&mut service).unwrap();
+            let d = service.load_working_tree_diff("kept/file", true).unwrap();
+            assert_eq!(d.new_file_content.as_deref(), Some("new\n"));
+            assert!(d.lines.iter().any(|l| l.content == "new"));
+            assert_eq!(load_dirty_snapshot(&service).unwrap().staged_files.len(), 2);
+            unstage_file(&mut service, "kept/file").unwrap();
+            discard_file(&mut service, "kept/file").unwrap();
+            assert_eq!(
+                std::fs::read(temp.path.join("kept/file")).unwrap(),
+                b"old\n"
+            );
+            assert!(!temp.path.join("hidden/file").exists());
+        }
+    }
+
+    #[test]
     fn discard_all_restores_git_checkout_encoding() {
         let (temp, repo) = init_test_repo("discard_encoded");
         crate::services::test_support::configure_test_signature(&repo);
@@ -649,6 +949,18 @@ mod tests {
         service.stage_all_dirty_changes().unwrap();
         service.commit_dirty_changes("encoded file", "").unwrap();
         std::fs::write(&path, utf16("updated\n")).unwrap();
+        let diff = service
+            .load_working_tree_diff("draft.utf16", false)
+            .unwrap();
+        assert_eq!(diff.old_file_content.as_deref(), Some("original\n"));
+        assert_eq!(diff.new_file_content.as_deref(), Some("updated\n"));
+        assert!(diff.lines.iter().any(|l| l.content == "updated"));
+        let worktrees = tempfile::tempdir().unwrap();
+        let linked = worktrees.path().join("encoded");
+        service
+            .add_worktree(&linked, Some("encoded"), "HEAD")
+            .unwrap();
+        assert_eq!(std::fs::read(linked.join("draft.utf16")).unwrap(), original);
         discard_all_dirty_changes(&mut service).unwrap();
         assert_eq!(std::fs::read(path).unwrap(), original);
     }

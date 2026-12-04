@@ -152,86 +152,49 @@ pub(super) fn add_worktree(
         })?;
     }
 
-    // libgit2's `repo.worktree()` calls mkdir (not mkdir -p) internally, so
-    // any missing parent — common when the default dir lives under a
-    // `<repo>.worktrees/` sibling that hasn't been created yet — surfaces as
-    // "failed to make directory". Pre-create the parent chain.
-    if let Some(parent) = path.parent() {
-        if !parent.exists() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                GitError::Other(format!(
-                    "create parent '{}' for worktree: {e}",
-                    parent.display(),
-                ))
-            })?;
-        }
-    }
-
-    // libgit2's `repo.worktree()` calls mkdir internally and fails if the
-    // target already exists — even when empty. The UI's default working-dir
-    // often points at a pre-created empty dir (user clicked Browse, or the
-    // parent `.worktrees` tree was scaffolded), so handle that case here:
-    // reject non-empty dirs, remove empty ones so libgit2 can mkdir fresh.
-    if path.exists() {
-        let is_empty = path
-            .read_dir()
-            .map(|mut entries| entries.next().is_none())
-            .unwrap_or(false);
-        if !is_empty {
-            return Err(GitError::Other(format!(
-                "worktree path '{}' already exists and is not empty",
-                path.display(),
-            )));
-        }
-        std::fs::remove_dir(path).map_err(|e| {
-            GitError::Other(format!(
-                "remove empty dir '{}' before worktree add: {e}",
-                path.display(),
-            ))
-        })?;
-    }
-
-    let branch_reference = match new_branch_name {
-        Some(new_name) => {
-            let existing = service.repo.find_branch(new_name, git2::BranchType::Local);
-            if existing.is_ok() {
-                service
-                    .repo
-                    .find_reference(&format!("refs/heads/{new_name}"))
-                    .map_err(|e| wrap_git2_error(&format!("find ref for '{new_name}'"), e))?
-            } else {
-                service
-                    .repo
-                    .branch(new_name, &commit, false)
-                    .map_err(|e| wrap_git2_error(&format!("create branch '{new_name}'"), e))?;
-                if ref_to_checkout.contains('/')
-                    && service
-                        .repo
-                        .find_reference(&format!("refs/remotes/{ref_to_checkout}"))
-                        .is_ok()
-                {
-                    if let Ok(mut b) = service.repo.find_branch(new_name, git2::BranchType::Local) {
-                        let _ = b.set_upstream(Some(ref_to_checkout));
-                    }
-                }
-                service
-                    .repo
-                    .find_reference(&format!("refs/heads/{new_name}"))
-                    .map_err(|e| wrap_git2_error(&format!("find ref for '{new_name}'"), e))?
-            }
-        }
-        None => service
-            .repo
-            .find_reference(&format!("refs/heads/{ref_to_checkout}"))
-            .map_err(|e| wrap_git2_error(&format!("find ref for '{ref_to_checkout}'"), e))?,
+    let branch = new_branch_name.unwrap_or(ref_to_checkout);
+    let create = match service.repo.find_branch(branch, git2::BranchType::Local) {
+        Ok(_) => false,
+        Err(e) if e.code() == git2::ErrorCode::NotFound && new_branch_name.is_some() => true,
+        Err(e) => return Err(wrap_git2_error(&format!("find ref for '{branch}'"), e)),
     };
+    // The app runs and reports post-checkout below. Point Git's hook search
+    // at a regular file for this invocation so the hook only runs once.
+    let mut hooks_config = std::ffi::OsString::from("core.hooksPath=");
+    hooks_config.push(primary.path().join("HEAD"));
+    let mut command = std::process::Command::new("git");
+    command
+        .current_dir(command_dir(&service.repo)?)
+        .arg("-c")
+        .arg(hooks_config)
+        .args(["worktree", "add"]);
+    if create {
+        command
+            .args(["-b", branch, "--"])
+            .arg(path)
+            .arg(commit.id().to_string());
+    } else {
+        command.arg("--").arg(path).arg(branch);
+    }
+    let output = super::process::spawn_program(command, &[], "add worktree")?;
+    if !output.status.success() {
+        return Err(GitError::Other(process_output_detail(&output)));
+    }
 
-    let mut opts = git2::WorktreeAddOptions::new();
-    opts.reference(Some(&branch_reference));
-    service
-        .repo
-        .worktree(name, path, Some(&opts))
-        .map_err(|e| wrap_git2_error(&format!("add worktree '{name}'"), e))?;
+    if create
+        && service
+            .repo
+            .find_reference(&format!("refs/remotes/{ref_to_checkout}"))
+            .is_ok()
+    {
+        let mut branch = service
+            .repo
+            .find_branch(branch, git2::BranchType::Local)
+            .map_err(|e| wrap_git2_error("find new worktree branch", e))?;
+        branch
+            .set_upstream(Some(ref_to_checkout))
+            .map_err(|e| wrap_git2_error("set worktree upstream", e))?;
+    }
 
     // `git worktree add` runs post-checkout in the new worktree, coming from
     // the null commit.

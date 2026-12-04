@@ -165,14 +165,10 @@ fn source_from_head(repo: &Repository, file_path: &str, limit: u64) -> MediaSour
 }
 
 fn source_from_index(repo: &Repository, file_path: &str, limit: u64) -> MediaSource {
-    let Some(entry) = repo
-        .index()
-        .ok()
-        .and_then(|index| index.get_path(&super::paths::native(file_path), 0))
-    else {
+    let Some((oid, _)) = super::helpers::index_entry(repo, file_path) else {
         return MediaSource::Missing;
     };
-    source_from_oid(repo, entry.id, limit)
+    source_from_oid(repo, oid, limit)
 }
 
 fn source_from_tree(

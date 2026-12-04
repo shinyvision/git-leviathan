@@ -141,37 +141,65 @@ pub(super) fn load_working_tree_diff(
 ) -> Result<WorkingTreeDiffResult, GitError> {
     let repo = &service.repo;
     let old_path = super::working_tree::dirty_diff_old_path(repo, file_path, is_staged)?;
-    let mut opts = git2::DiffOptions::new();
-    opts.pathspec(super::paths::bytes(file_path).as_ref())
-        .disable_pathspec_match(true);
-
-    if old_path != file_path {
-        opts.pathspec(super::paths::bytes(&old_path).as_ref());
-    }
-    let mut diff = if is_staged {
-        let head_tree = repo
-            .head()
-            .ok()
-            .and_then(|head| head.peel_to_commit().ok())
-            .and_then(|commit| commit.tree().ok());
-        repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut opts))
-            .map_err(|e| wrap_git2_error("create staged diff", e))?
+    let path = super::paths::native(file_path);
+    let filtered = !is_staged
+        && ["working-tree-encoding", "filter", "eol", "ident", "text"]
+            .iter()
+            .any(|name| {
+                repo.get_attr_bytes(&path, name, git2::AttrCheckFlags::FILE_THEN_INDEX)
+                    .is_ok_and(|value| {
+                        matches!(
+                            git2::AttrValue::from_bytes(value),
+                            git2::AttrValue::String(_) | git2::AttrValue::True
+                        )
+                    })
+            });
+    let diff = if filtered || super::helpers::sparse_checkout(repo) {
+        native_file_diff(repo, &old_path, file_path, is_staged)?
     } else {
-        opts.include_untracked(true)
-            .recurse_untracked_dirs(true)
-            .show_untracked_content(true);
-        repo.diff_index_to_workdir(None, Some(&mut opts))
-            .map_err(|e| wrap_git2_error("create working tree diff", e))?
-    };
+        let mut opts = git2::DiffOptions::new();
+        opts.pathspec(super::paths::bytes(file_path).as_ref())
+            .disable_pathspec_match(true);
 
-    if old_path != file_path {
-        diff.find_similar(Some(
-            git2::DiffFindOptions::new()
-                .renames(true)
-                .for_untracked(true),
-        ))
-        .map_err(|e| wrap_git2_error("match renamed file", e))?;
-    }
+        if old_path != file_path {
+            opts.pathspec(super::paths::bytes(&old_path).as_ref());
+        }
+        let mut diff = if is_staged {
+            let head_tree = repo
+                .head()
+                .ok()
+                .and_then(|head| head.peel_to_commit().ok())
+                .and_then(|commit| commit.tree().ok());
+            repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut opts))
+                .map_err(|e| wrap_git2_error("create staged diff", e))?
+        } else {
+            opts.include_untracked(true)
+                .recurse_untracked_dirs(true)
+                .show_untracked_content(true);
+            repo.diff_index_to_workdir(None, Some(&mut opts))
+                .map_err(|e| wrap_git2_error("create working tree diff", e))?
+        };
+
+        if old_path != file_path {
+            diff.find_similar(Some(
+                git2::DiffFindOptions::new()
+                    .renames(true)
+                    .for_untracked(true),
+            ))
+            .map_err(|e| wrap_git2_error("match renamed file", e))?;
+        }
+        diff
+    };
+    let canonical = if filtered
+        && repo.workdir().is_some_and(|dir| {
+            dir.join(&path)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        }) {
+        Some(filtered_workdir_content(repo, file_path)?)
+    } else {
+        None
+    };
     let mut result = process_git_diff(
         diff,
         file_path,
@@ -186,7 +214,7 @@ pub(super) fn load_working_tree_diff(
             if is_staged {
                 content_from_index(repo, file_path)
             } else {
-                content_from_workdir(repo, file_path)
+                canonical.unwrap_or_else(|| content_from_workdir(repo, file_path))
             }
         },
     )?;
@@ -204,6 +232,120 @@ pub(super) fn load_working_tree_diff(
     }
     result.dirty_signature = Some(signature_for_paths(repo, &old_path, file_path, is_staged));
     Ok(result)
+}
+
+/// Native Git interprets checkout filters and sparse indexes. For an
+/// untracked destination, build a private one-path index so the diff uses
+/// the same clean filters, modes and rename source as a tracked path.
+fn native_file_diff(
+    repo: &git2::Repository,
+    old: &str,
+    path: &str,
+    staged: bool,
+) -> Result<git2::Diff<'static>, GitError> {
+    use std::process::Command;
+    let dir = super::helpers::command_dir(repo)?;
+    let relative = super::paths::native(path);
+    let mut diff = Command::new("git");
+    diff.current_dir(&dir).args([
+        "--literal-pathspecs",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--full-index",
+        "--find-renames",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ]);
+    let _scratch;
+    if staged {
+        diff.arg("--cached");
+    } else if super::helpers::index_entry(repo, path).is_none()
+        && std::path::Path::new(&dir)
+            .join(&relative)
+            .symlink_metadata()
+            .is_ok_and(|m| !m.is_dir())
+    {
+        _scratch = tempfile::tempdir().map_err(|e| GitError::Other(e.to_string()))?;
+        let index = _scratch.path().join("index");
+        let mut setup = Command::new("git");
+        setup
+            .current_dir(&dir)
+            .env("GIT_INDEX_FILE", &index)
+            .arg("--literal-pathspecs");
+        if let Some((id, mode)) = super::helpers::index_entry(repo, old) {
+            setup
+                .args([
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("{mode:o}"),
+                    &id.to_string(),
+                ])
+                .arg(&relative);
+        } else {
+            setup.args(["add", "--intent-to-add", "--"]).arg(&relative);
+        }
+        let output = super::process::capture_program(setup, "prepare file diff", None)?;
+        if !output.status.success() {
+            return Err(GitError::Other(super::helpers::process_output_detail(
+                &output,
+            )));
+        }
+        diff.env("GIT_INDEX_FILE", index);
+    }
+    diff.arg("--").arg(relative);
+    if staged && old != path {
+        diff.arg(super::paths::native(old));
+    }
+    let output = super::process::capture_program(diff, "load file diff", None)?;
+    if !output.status.success() {
+        return Err(GitError::Other(super::helpers::process_output_detail(
+            &output,
+        )));
+    }
+    git2::Diff::from_buffer(&output.stdout).map_err(|e| wrap_git2_error("read file patch", e))
+}
+
+/// Ask Git for the exact bytes that staging would store. Keep the blob
+/// used for syntax highlighting out of the user's object database.
+fn filtered_workdir_content(repo: &git2::Repository, path: &str) -> Result<FileContent, GitError> {
+    let dir = super::helpers::command_dir(repo)?;
+    let relative = super::paths::native(path);
+    let bytes = std::fs::metadata(std::path::Path::new(&dir).join(&relative))
+        .map_err(|e| GitError::Other(e.to_string()))?
+        .len() as usize;
+    if bytes > MAX_HIGHLIGHT_FILE_BYTES {
+        return Ok(FileContent::skipped(DiffContentSkipReason::TooManyBytes {
+            bytes,
+            max: MAX_HIGHLIGHT_FILE_BYTES,
+        }));
+    }
+    let objects = tempfile::tempdir().map_err(|e| GitError::Other(e.to_string()))?;
+    let mut hash = std::process::Command::new("git");
+    hash.current_dir(&dir)
+        .env("GIT_OBJECT_DIRECTORY", objects.path())
+        .args(["hash-object", "-w", "--"])
+        .arg(relative);
+    let output = super::process::capture_program(hash, "read filtered file", None)?;
+    if !output.status.success() {
+        return Err(GitError::Other(super::helpers::process_output_detail(
+            &output,
+        )));
+    }
+    let id = String::from_utf8_lossy(&output.stdout);
+    let mut cat = std::process::Command::new("git");
+    cat.current_dir(dir)
+        .env("GIT_OBJECT_DIRECTORY", objects.path())
+        .args(["cat-file", "blob", id.trim()]);
+    let output = super::process::capture_program(cat, "read filtered blob", None)?;
+    if !output.status.success() {
+        return Err(GitError::Other(super::helpers::process_output_detail(
+            &output,
+        )));
+    }
+    Ok(content_from_bytes(&output.stdout))
 }
 
 pub(super) fn compute_dirty_signature(
@@ -231,21 +373,15 @@ fn signature_for_paths(
             .and_then(|c| c.tree().ok())
             .and_then(|t| t.get_path(&super::paths::native(old_path)).ok())
             .map(|e| left_key(e.id(), e.filemode() as u32));
-        let index = repo
-            .index()
-            .ok()
-            .and_then(|i| i.get_path(&super::paths::native(file_path), 0))
-            .map(|e| format!("{:o}:{}", e.mode, e.id));
+        let index =
+            super::helpers::index_entry(repo, file_path).map(|(id, mode)| format!("{mode:o}:{id}"));
         DirtyDiffSignature {
             left: head,
             right: index,
         }
     } else {
-        let index = repo
-            .index()
-            .ok()
-            .and_then(|i| i.get_path(&super::paths::native(old_path), 0))
-            .map(|e| left_key(e.id, e.mode));
+        let index =
+            super::helpers::index_entry(repo, old_path).map(|(id, mode)| left_key(id, mode));
         let workdir = repo
             .workdir()
             .map(|wd| wd.join(super::paths::native(file_path)))
@@ -562,14 +698,10 @@ fn content_from_head(repo: &git2::Repository, file_path: &str) -> FileContent {
 }
 
 fn content_from_index(repo: &git2::Repository, file_path: &str) -> FileContent {
-    let Some(entry) = repo
-        .index()
-        .ok()
-        .and_then(|index| index.get_path(&super::paths::native(file_path), 0))
-    else {
+    let Some((oid, _)) = super::helpers::index_entry(repo, file_path) else {
         return FileContent::missing();
     };
-    let Ok(blob) = repo.find_blob(entry.id) else {
+    let Ok(blob) = repo.find_blob(oid) else {
         return FileContent::missing();
     };
     content_from_blob(&blob)

@@ -72,11 +72,68 @@ pub(super) fn command_dir(repo: &Repository) -> Result<String, GitError> {
         .ok_or_else(|| GitError::Other(format!("repository path is not UTF-8: {}", dir.display())))
 }
 
+pub(super) fn git_files(
+    repo: &Repository,
+    args: &[&str],
+    paths: &[&str],
+) -> Result<Output, GitError> {
+    let mut command = std::process::Command::new("git");
+    command
+        .current_dir(command_dir(repo)?)
+        .arg("--literal-pathspecs")
+        .args(args)
+        .arg("--");
+    for path in paths {
+        command.arg(super::paths::native(path));
+    }
+    super::process::capture_program(command, args[0], None)
+}
+
+pub(super) fn sparse_checkout(repo: &Repository) -> bool {
+    git2::Config::open(&repo.path().join("config.worktree"))
+        .ok()
+        .and_then(|c| c.get_bool("core.sparseCheckout").ok())
+        .or_else(|| {
+            repo.config()
+                .ok()
+                .and_then(|c| c.get_bool("core.sparseCheckout").ok())
+        })
+        .unwrap_or(false)
+}
+
+pub(super) fn index_entry(repo: &Repository, path: &str) -> Option<(Oid, u32)> {
+    if let Ok(mut index) = repo.index() {
+        // Native Git can replace the index while this repository stays open.
+        if index.read(false).is_ok() {
+            return index
+                .get_path(&super::paths::native(path), 0)
+                .map(|e| (e.id, e.mode));
+        }
+    }
+    let output = git_files(repo, &["ls-files", "--stage", "-z"], &[path]).ok()?;
+    for row in output.stdout.split(|b| *b == 0) {
+        let Some(tab) = row.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        if &row[tab + 1..] != super::paths::bytes(path).as_ref() {
+            continue;
+        }
+        let mut header = std::str::from_utf8(&row[..tab]).ok()?.split(' ');
+        let mode = u32::from_str_radix(header.next()?, 8).ok()?;
+        let oid = Oid::from_str(header.next()?).ok()?;
+        if header.next() == Some("0") {
+            return Some((oid, mode));
+        }
+    }
+    None
+}
+
 /// Whether the repository index currently records merge conflicts. Errors
 /// reading the index are treated as "no conflicts".
 pub(super) fn index_has_conflicts(repo: &Repository) -> bool {
     let Ok(mut index) = repo.index() else {
-        return false;
+        return git_files(repo, &["ls-files", "--unmerged", "-z"], &[])
+            .is_ok_and(|out| out.status.success() && !out.stdout.is_empty());
     };
     let _ = index.read(true);
     index.has_conflicts()
