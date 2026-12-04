@@ -330,12 +330,16 @@ fn run_post_checkout(service: &GitService, previous: git2::Oid) {
 }
 
 pub(super) fn current_branch_name(service: &GitService) -> Option<String> {
-    service
-        .repo
-        .head()
-        .ok()
-        .filter(|head| head.is_branch())
-        .and_then(|head| head.shorthand().map(|name| name.to_string()))
+    match service.repo.head() {
+        Ok(head) if head.is_branch() => head.shorthand().map(str::to_owned),
+        Err(error) if error.code() == git2::ErrorCode::UnbornBranch => {
+            let head = service.repo.find_reference("HEAD").ok()?;
+            head.symbolic_target()?
+                .strip_prefix("refs/heads/")
+                .map(str::to_owned)
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn workdir_has_changes(service: &GitService) -> Result<bool, GitError> {

@@ -297,6 +297,30 @@ mod tests {
         );
     }
     #[test]
+    fn unborn_branch_has_its_name_and_no_line_to_other_history() {
+        let (temp, repo) = test_support::init_test_repo("unborn_graph");
+        repo.set_head("refs/heads/docs").unwrap();
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let loaded = crate::services::presenter::projection::project_loaded(service.load_repo(10));
+        assert_eq!(loaded.projection.current_branch, "docs");
+        assert!(loaded.projection.head_hash.is_none());
+        let dirty = &loaded.projection.graph_rows[0];
+        assert!(dirty.dotted_lower.is_empty());
+        assert!(dirty.dotted_connectors.is_empty());
+        assert!(loaded.projection.graph_rows[1].dotted_upper.is_empty());
+        test_support::configure_test_signature(&repo);
+        service.commit_dirty_changes("new root", "").unwrap();
+        assert_eq!(
+            repo.head()
+                .unwrap()
+                .peel_to_commit()
+                .unwrap()
+                .parent_count(),
+            0
+        );
+    }
+
+    #[test]
     fn stash_remains_selectable_and_can_be_applied_after_rewording_its_base() {
         let (temp, repo) = test_support::init_test_repo("orphaned_stash_base");
         test_support::configure_test_signature(&repo);

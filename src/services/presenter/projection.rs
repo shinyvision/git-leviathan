@@ -254,7 +254,7 @@ pub fn project_repo(snapshot: RepoSnapshot) -> RepositoryProjection {
     let dirty = dirty.filter(DirtySnapshot::needs_working_tree_row);
     let has_dirty_changes = dirty.is_some();
     let dirty_parent_hashes = if has_dirty_changes {
-        resolve_dirty_parent_hashes(&head_hash, &refs, &commit_snapshots, dirty.as_ref())
+        resolve_dirty_parent_hashes(&head_hash, &refs, dirty.as_ref())
     } else {
         Vec::new()
     };
@@ -617,25 +617,9 @@ fn build_commit_presentations(
         .collect()
 }
 
-fn resolve_dirty_parent_hash(
-    head_hash: &Option<String>,
-    refs: &[RepoRef],
-    commits: &[CommitSnapshot],
-) -> Option<String> {
-    head_hash
-        .clone()
-        .or_else(|| {
-            refs.iter()
-                .find(|repo_ref| repo_ref.is_current)
-                .map(|repo_ref| repo_ref.target_hash.clone())
-        })
-        .or_else(|| commits.first().map(|commit| commit.hash.clone()))
-}
-
 fn resolve_dirty_parent_hashes(
     head_hash: &Option<String>,
     refs: &[RepoRef],
-    commits: &[CommitSnapshot],
     dirty: Option<&DirtySnapshot>,
 ) -> Vec<String> {
     let mut parent_hashes = dirty
@@ -643,7 +627,10 @@ fn resolve_dirty_parent_hashes(
         .unwrap_or_default();
 
     if parent_hashes.is_empty() {
-        parent_hashes.extend(resolve_dirty_parent_hash(head_hash, refs, commits));
+        let head = head_hash
+            .as_ref()
+            .or_else(|| refs.iter().find(|r| r.is_current).map(|r| &r.target_hash));
+        parent_hashes.extend(head.cloned());
     }
 
     let mut deduped = Vec::new();
@@ -684,6 +671,9 @@ fn mark_dirty_graph_path(
     dirty_row.has_commit = false;
     dirty_row.author_initials.clear();
     dirty_row.is_merge = false;
+    if dirty_parent_hashes.is_empty() {
+        return;
+    }
 
     let dirty_lane = dirty_row.commit_lane as f32;
     let connector_lanes = dirty_row
