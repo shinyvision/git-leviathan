@@ -19,6 +19,7 @@ pub(crate) struct State {
     pub branch_name: String,
     pub remote_ref: String,
     pub new_branch_input: String,
+    pub different_upstream: Option<String>,
 }
 
 pub(crate) fn dialog(state: State) -> Dialog {
@@ -27,7 +28,10 @@ pub(crate) fn dialog(state: State) -> Dialog {
         owner: DialogOwner::native(OWNER_ID),
         message: DialogMessage {
             title: None,
-            text: format!("A local '{}' already exists.", state.branch_name),
+            text: match &state.different_upstream {
+                Some(upstream) => format!("Local '{}' tracks '{}'. Create a branch for '{}', or reset '{}' and keep its existing upstream.",state.branch_name,upstream,state.remote_ref,state.branch_name),
+                None => format!("A local '{}' already exists.", state.branch_name),
+            },
         },
         data: vec![
             DialogData {

@@ -202,6 +202,45 @@ mod tests {
     }
 
     #[test]
+    fn abort_in_place_revert_restores_only_changes_to_the_effective_head_tree() {
+        let (temp, repo) = init_test_repo("revert_replacement");
+        configure_test_signature(&repo);
+        write_file(&temp.path, "tracked.txt", "target");
+        let target = commit_all(&repo, "target");
+        write_file(&temp.path, "other", "old");
+        let original = commit_all(&repo, "original");
+        let git = |args: &[&str]| {
+            let out = spawn_git_command(temp.path_str(), args, "fixture").unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        write_file(&temp.path, "other", "replacement");
+        git(&["commit", "-qam", "replacement", "--amend"]);
+        let effective = repo.head().unwrap().target().unwrap();
+        git(&["reset", "--hard", &original.to_string()]);
+        git(&["replace", &original.to_string(), &effective.to_string()]);
+        git(&["reset", "--hard", "HEAD"]);
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        revert_commit(&mut service, &target.to_string(), false).unwrap();
+        service
+            .resume_sequencer(
+                crate::core::WorkingTreeOperation::Revert,
+                super::super::SequencerAction::Abort,
+            )
+            .unwrap();
+        assert!(git(&["status", "--porcelain"]).is_empty());
+        assert_eq!(git(&["show", ":other"]), b"replacement");
+        assert_eq!(
+            std::fs::read(temp.path.join("other")).unwrap(),
+            b"replacement"
+        );
+    }
+
+    #[test]
     fn finishing_a_clean_in_place_revert_keeps_independent_drafts_and_head() {
         use super::super::SequencerAction;
         for action in [

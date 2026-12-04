@@ -12,9 +12,10 @@ use crate::services::git_error::GitError;
 
 pub(super) enum CheckoutRemoteBranchResult {
     Success,
-    LocalAheadOfRemote {
+    LocalBranchConflict {
         branch_name: String,
         remote_ref: String,
+        different_upstream: Option<String>,
     },
 }
 
@@ -51,6 +52,21 @@ pub(super) fn checkout_remote_branch(
 
     let local_oid = {
         let local = find_branch_or(&service.repo, branch_name, BranchType::Local)?;
+        let local_ref = format!("refs/heads/{branch_name}");
+        let selected = format!("refs/remotes/{remote_ref}");
+        if let Ok(upstream) = service.repo.branch_upstream_name(&local_ref) {
+            if let Some(other) = upstream.as_str().filter(|name| *name != selected) {
+                let other = other
+                    .strip_prefix("refs/remotes/")
+                    .or_else(|| other.strip_prefix("refs/heads/"))
+                    .unwrap_or(other);
+                return Ok(CheckoutRemoteBranchResult::LocalBranchConflict {
+                    branch_name: branch_name.to_owned(),
+                    remote_ref,
+                    different_upstream: Some(other.to_owned()),
+                });
+            }
+        }
         local.get().target().ok_or_else(|| {
             GitError::ReferenceBroken(format!("local branch '{}' has no target", branch_name))
         })?
@@ -73,9 +89,10 @@ pub(super) fn checkout_remote_branch(
         )?;
         Ok(CheckoutRemoteBranchResult::Success)
     } else {
-        Ok(CheckoutRemoteBranchResult::LocalAheadOfRemote {
+        Ok(CheckoutRemoteBranchResult::LocalBranchConflict {
             branch_name: branch_name.to_string(),
             remote_ref,
+            different_upstream: None,
         })
     }
 }

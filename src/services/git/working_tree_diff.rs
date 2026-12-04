@@ -315,7 +315,40 @@ fn native_file_diff(
             &output,
         )));
     }
-    git2::Diff::from_buffer(&output.stdout).map_err(|e| wrap_git2_error("read file patch", e))
+    match git2::Diff::from_buffer(&output.stdout) {
+        Ok(diff) => Ok(diff),
+        Err(error) => {
+            // Git omits the ---/+++ pair for empty additions and deletions.
+            // These have no hunks; retain the remaining deltas of a type change.
+            let empty = git2::Oid::hash_object(git2::ObjectType::Blob, b"")
+                .map_err(|e| wrap_git2_error("identify empty blob", e))?;
+            let zero = git2::Oid::zero();
+            let added = format!("index {zero}..{empty}\n");
+            let deleted = format!("index {empty}..{zero}\n");
+            let mut filtered = Vec::new();
+            let mut lines = output.stdout.split_inclusive(|b| *b == b'\n').peekable();
+            while let Some(line) = lines.next() {
+                if line.starts_with(b"diff --git ") {
+                    let mut rest = lines.clone();
+                    if let (Some(mode), Some(index)) = (rest.next(), rest.next()) {
+                        let empty_file = (mode.starts_with(b"new file mode ")
+                            && index == added.as_bytes())
+                            || (mode.starts_with(b"deleted file mode ")
+                                && index == deleted.as_bytes());
+                        if empty_file && rest.peek().is_none_or(|l| l.starts_with(b"diff --git ")) {
+                            lines = rest;
+                            continue;
+                        }
+                    }
+                }
+                filtered.extend_from_slice(line);
+            }
+            if filtered.len() == output.stdout.len() {
+                return Err(wrap_git2_error("read file patch", error));
+            }
+            git2::Diff::from_buffer(&filtered).map_err(|e| wrap_git2_error("read file patch", e))
+        }
+    }
 }
 
 /// Ask Git for the exact bytes that staging would store. Keep the blob
@@ -704,10 +737,30 @@ where
 
     let result_lines = lines.into_inner();
     let result_lines = normalize_eof_newline_changes(result_lines);
-    let (result_lines, intra_line_skip) = compute_intra_line_diffs(result_lines);
+    let (mut result_lines, intra_line_skip) = compute_intra_line_diffs(result_lines);
 
     let old_file_content = old_content_getter();
     let new_file_content = new_content_getter();
+    if result_lines.is_empty() && old_file_content.skip.is_none() && new_file_content.skip.is_none()
+    {
+        let header = match (
+            old_file_content.text.as_deref(),
+            new_file_content.text.as_deref(),
+        ) {
+            (None, Some("")) => Some("Empty file added"),
+            (Some(""), None) => Some("Empty file deleted"),
+            _ => None,
+        };
+        if let Some(header) = header {
+            result_lines.push(WorkingTreeDiffLine {
+                line_type: DiffLineType::FileHeader,
+                content: header.into(),
+                old_lineno: None,
+                new_lineno: None,
+                segments: vec![],
+            });
+        }
+    }
     let mut fallbacks = DiffFallbacks {
         intra_line_skip,
         truncation: None,
@@ -1228,6 +1281,55 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.content == "Binary file changed"));
+    }
+
+    #[test]
+    fn header_only_empty_additions_and_deletions_render_with_native_git() {
+        for split in [false, true] {
+            let (temp, repo) = init_test_repo("empty_patch_file");
+            if !split {
+                write_file(&temp.path, ".gitattributes", "*.txt text=auto\n");
+            }
+            write_file(&temp.path, "old empty.txt", "");
+            commit_all(&repo, "empty file");
+            if split {
+                let out = super::super::process::spawn_git_command(
+                    temp.path_str(),
+                    &["update-index", "--split-index"],
+                    "enable split index",
+                )
+                .unwrap();
+                assert!(out.status.success());
+            }
+            let mut service = GitService::open(temp.path_str()).unwrap();
+            std::fs::remove_file(temp.path.join("old empty.txt")).unwrap();
+            assert_eq!(
+                service
+                    .load_working_tree_diff("old empty.txt", false)
+                    .unwrap()
+                    .lines[0]
+                    .content,
+                "Empty file deleted"
+            );
+            service.stage_file("old empty.txt").unwrap();
+            assert_eq!(
+                service
+                    .load_working_tree_diff("old empty.txt", true)
+                    .unwrap()
+                    .lines[0]
+                    .content,
+                "Empty file deleted"
+            );
+            write_file(&temp.path, "new empty.txt", "");
+            assert_eq!(
+                service
+                    .load_working_tree_diff("new empty.txt", false)
+                    .unwrap()
+                    .lines[0]
+                    .content,
+                "Empty file added"
+            );
+        }
     }
 
     #[test]

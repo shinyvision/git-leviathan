@@ -54,12 +54,14 @@ impl Presenter for DefaultPresenter {
             RemoteCheckoutOutcome::Success(s) => {
                 LoadedRemoteCheckoutOutcome::Success(Box::new(projection::project_loaded(*s)))
             }
-            RemoteCheckoutOutcome::LocalAheadOfRemote {
+            RemoteCheckoutOutcome::LocalBranchConflict {
                 branch_name,
                 remote_ref,
-            } => LoadedRemoteCheckoutOutcome::LocalAheadOfRemote {
+                different_upstream,
+            } => LoadedRemoteCheckoutOutcome::LocalBranchConflict {
                 branch_name,
                 remote_ref,
+                different_upstream,
             },
         }
     }

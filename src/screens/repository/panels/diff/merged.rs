@@ -14,6 +14,7 @@ use super::{DiffLoadMode, DiffPanel, DiffPanelAction, SingleFileDiffKind, Single
 pub struct MergedFileDiffState {
     pub hashes: Vec<String>,
     pub file_path: String,
+    pub load_error: Option<String>,
     pub diff_lines: Option<Arc<Vec<WorkingTreeDiffLine>>>,
     pub old_highlight_document: Option<HighlightDocument>,
     pub new_highlight_document: Option<HighlightDocument>,
@@ -28,6 +29,9 @@ impl SingleFileDiffView for MergedFileDiffState {
     fn file_path(&self) -> &str {
         &self.file_path
     }
+    fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
     fn render_data(&self) -> Option<Arc<crate::widgets::diff_canvas::DiffCanvasData>> {
         self.render_data.clone()
     }
@@ -40,6 +44,10 @@ impl DiffLoadMode for MergedFileDiffState {
 
     fn lines(&self) -> Option<Arc<Vec<WorkingTreeDiffLine>>> {
         self.diff_lines.clone()
+    }
+
+    fn set_load_error(&mut self, error: Option<String>) {
+        self.load_error = error;
     }
 
     fn set_lines(&mut self, lines: Arc<Vec<WorkingTreeDiffLine>>) {
@@ -96,6 +104,7 @@ impl DiffPanel {
         self.merged_file_diff = Some(MergedFileDiffState {
             hashes: hashes.clone(),
             file_path: path.clone(),
+            load_error: None,
             diff_lines: None,
             old_highlight_document: None,
             new_highlight_document: None,

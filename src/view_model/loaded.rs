@@ -79,9 +79,10 @@ pub enum LoadedStashApplyOutcome {
 #[derive(Debug, Clone)]
 pub enum LoadedRemoteCheckoutOutcome {
     Success(Box<LoadedRepo>),
-    LocalAheadOfRemote {
+    LocalBranchConflict {
         branch_name: String,
         remote_ref: String,
+        different_upstream: Option<String>,
     },
 }
 

@@ -409,6 +409,7 @@ impl DiffPanel {
         view::DiffViewModel {
             file_path: state.file_path(),
             render_data: state.render_data(),
+            load_error: state.load_error(),
             selection: self.selection_for(crate::widgets::diff_canvas::CANVAS_ID),
             scroll_y: self.diff_scroll_y,
             shift_held: self.shift_held,
@@ -706,6 +707,7 @@ impl DiffPanel {
 /// the field source differs, the projection shape does not. Impls live in
 /// each mode file.
 pub(super) trait SingleFileDiffView {
+    fn load_error(&self) -> Option<&str>;
     fn file_path(&self) -> &str;
     fn render_data(&self) -> Option<Arc<DiffCanvasData>>;
 }
@@ -716,6 +718,7 @@ pub(super) trait SingleFileDiffView {
 /// validate the incoming `WorkingTreeDiffResult` and build render rows without
 /// the caller caring which mode is active.
 pub(in crate::screens::repository) trait DiffLoadMode {
+    fn set_load_error(&mut self, error: Option<String>);
     fn file_path(&self) -> &str;
     fn lines(&self) -> Option<Arc<Vec<WorkingTreeDiffLine>>>;
     fn set_lines(&mut self, lines: Arc<Vec<WorkingTreeDiffLine>>);
@@ -846,20 +849,25 @@ pub(in crate::screens::repository) fn on_diff_loaded<S: DiffLoadMode>(
     generation: u64,
     result: Result<WorkingTreeDiffResult, crate::services::GitError>,
 ) -> Vec<DiffPanelAction> {
-    let Ok(diff_result) = result else {
+    let Some(state) = slot.as_mut().filter(|s| s.generation() == generation) else {
         return Vec::new();
     };
-    let Some(state) = slot.as_mut() else {
-        return Vec::new();
+    let diff_result = match result {
+        Ok(diff) => diff,
+        Err(error) => {
+            state.set_load_error(Some(error.to_string()));
+            return Vec::new();
+        }
     };
     let span = crate::perf::Span::new("ui.diff_result_apply")
         .field("active_path", state.file_path())
         .field("result_path", &diff_result.file_path)
         .field("lines", diff_result.lines.len());
-    if state.file_path() != diff_result.file_path || state.generation() != generation {
+    if state.file_path() != diff_result.file_path {
         span.finish_with("applied", false);
         return Vec::new();
     }
+    state.set_load_error(None);
     if let Some(kind) = diff_result
         .fallbacks
         .media_kind()

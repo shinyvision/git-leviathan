@@ -54,9 +54,10 @@ pub const COMMIT_LOAD_LIMIT: usize = 500;
 #[derive(Debug, Clone)]
 pub enum RemoteCheckoutOutcome {
     Success(Box<RepoSnapshot>),
-    LocalAheadOfRemote {
+    LocalBranchConflict {
         branch_name: String,
         remote_ref: String,
+        different_upstream: Option<String>,
     },
 }
 
@@ -250,12 +251,14 @@ impl GitService {
             checkout::CheckoutRemoteBranchResult::Success => Ok(RemoteCheckoutOutcome::Success(
                 Box::new(self.load_repo(COMMIT_LOAD_LIMIT)),
             )),
-            checkout::CheckoutRemoteBranchResult::LocalAheadOfRemote {
+            checkout::CheckoutRemoteBranchResult::LocalBranchConflict {
                 branch_name,
                 remote_ref,
-            } => Ok(RemoteCheckoutOutcome::LocalAheadOfRemote {
+                different_upstream,
+            } => Ok(RemoteCheckoutOutcome::LocalBranchConflict {
                 branch_name,
                 remote_ref,
+                different_upstream,
             }),
         }
     }
@@ -1263,6 +1266,52 @@ mod tests {
     }
 
     #[test]
+    fn checkout_of_another_remotes_same_named_branch_requires_a_choice() {
+        let (temp, repo) = init_test_repo("fork_checkout_keeps_upstream");
+        let renamed = super::process::spawn_git_command(
+            temp.path_str(),
+            &["branch", "-M", "main"],
+            "set fixture branch",
+        )
+        .unwrap();
+        assert!(renamed.status.success());
+        let (upstream, bare) = init_bare_test_repo("fork_checkout_upstream");
+        let (fork, _) = init_bare_test_repo("fork_checkout_fork");
+        let (base, fork_tip) = create_duplicate_remote_main_refs(&repo, &temp.path);
+        add_remote(&repo, "origin", upstream.path_str());
+        add_remote(&repo, "fork", fork.path_str());
+        push_refspec(&repo, "origin", "refs/heads/main:refs/heads/main");
+        repo.find_branch("main", git2::BranchType::Local)
+            .unwrap()
+            .set_upstream(Some("origin/main"))
+            .unwrap();
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        for tip in [base, fork_tip] {
+            repo.reference("refs/remotes/fork/main", tip, true, "fork tip")
+                .unwrap();
+            let outcome = service
+                .checkout_remote_branch("refs/remotes/fork/main")
+                .unwrap();
+            assert!(
+                matches!(outcome,RemoteCheckoutOutcome::LocalBranchConflict { different_upstream: Some(up), .. } if up=="origin/main")
+            );
+            assert_eq!(repo.refname_to_id("refs/heads/main").unwrap(), base);
+        }
+        service
+            .create_branch_from_remote_ref_and_checkout("fork-review", "refs/remotes/fork/main")
+            .unwrap();
+        let branch = repo
+            .find_branch("fork-review", git2::BranchType::Local)
+            .unwrap();
+        assert_eq!(
+            branch.upstream().unwrap().name().unwrap(),
+            Some("fork/main")
+        );
+        assert_eq!(branch.get().target(), Some(fork_tip));
+        assert_eq!(bare.refname_to_id("refs/heads/main").unwrap(), base);
+    }
+
+    #[test]
     fn checkout_remote_branch_short_name_duplicate_requires_exact_ref() {
         let (temp_repo, repo) = init_test_repo("checkout_ambiguous_duplicate_remote");
         create_duplicate_remote_main_refs(&repo, &temp_repo.path);
@@ -1944,7 +1993,7 @@ mod tests {
         write_file(&temp.path, "tracked.txt", "uncommitted working draft\n");
         assert!(matches!(
             service.checkout_remote_branch("origin/topic").unwrap(),
-            RemoteCheckoutOutcome::LocalAheadOfRemote { .. }
+            RemoteCheckoutOutcome::LocalBranchConflict { .. }
         ));
         service
             .reset_branch_to_remote_and_checkout("topic", "origin/topic")

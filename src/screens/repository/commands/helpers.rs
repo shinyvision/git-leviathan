@@ -314,15 +314,17 @@ pub(in crate::screens::repository) fn handle_remote_checkout(
             screen.data.pending_focus = None;
             screen.reload_task()
         }
-        LoadedRemoteCheckoutOutcome::LocalAheadOfRemote {
+        LoadedRemoteCheckoutOutcome::LocalBranchConflict {
             branch_name,
             remote_ref,
+            different_upstream,
         } => {
             screen
                 .overlay_manager
                 .open_toolbar_dialog(conflict_checkout::dialog(conflict_checkout::State {
                     branch_name,
                     remote_ref,
+                    different_upstream,
                     new_branch_input: String::new(),
                 }));
             Task::none()

@@ -14,6 +14,7 @@ pub struct CommitFileDiffState {
     pub commit_idx: usize,
     pub commit_hash: String,
     pub file_path: String,
+    pub load_error: Option<String>,
     pub diff_lines: Option<Arc<Vec<WorkingTreeDiffLine>>>,
     pub old_highlight_document: Option<HighlightDocument>,
     pub new_highlight_document: Option<HighlightDocument>,
@@ -28,6 +29,9 @@ impl SingleFileDiffView for CommitFileDiffState {
     fn file_path(&self) -> &str {
         &self.file_path
     }
+    fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
     fn render_data(&self) -> Option<Arc<crate::widgets::diff_canvas::DiffCanvasData>> {
         self.render_data.clone()
     }
@@ -40,6 +44,10 @@ impl DiffLoadMode for CommitFileDiffState {
 
     fn lines(&self) -> Option<Arc<Vec<WorkingTreeDiffLine>>> {
         self.diff_lines.clone()
+    }
+
+    fn set_load_error(&mut self, error: Option<String>) {
+        self.load_error = error;
     }
 
     fn set_lines(&mut self, lines: Arc<Vec<WorkingTreeDiffLine>>) {
@@ -100,6 +108,7 @@ impl DiffPanel {
             commit_idx,
             commit_hash: commit_hash.clone(),
             file_path: path.clone(),
+            load_error: None,
             diff_lines: None,
             old_highlight_document: None,
             new_highlight_document: None,

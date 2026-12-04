@@ -15,6 +15,7 @@ use super::{DiffLoadMode, DiffPanel, DiffPanelAction, SingleFileDiffKind, Single
 pub struct DirtyFileDiffState {
     pub file_path: String,
     pub is_staged: bool,
+    pub load_error: Option<String>,
     pub diff_lines: Option<Arc<Vec<WorkingTreeDiffLine>>>,
     pub old_highlight_document: Option<HighlightDocument>,
     pub new_highlight_document: Option<HighlightDocument>,
@@ -30,6 +31,9 @@ impl SingleFileDiffView for DirtyFileDiffState {
     fn file_path(&self) -> &str {
         &self.file_path
     }
+    fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
     fn render_data(&self) -> Option<Arc<crate::widgets::diff_canvas::DiffCanvasData>> {
         self.render_data.clone()
     }
@@ -42,6 +46,10 @@ impl DiffLoadMode for DirtyFileDiffState {
 
     fn lines(&self) -> Option<Arc<Vec<WorkingTreeDiffLine>>> {
         self.diff_lines.clone()
+    }
+
+    fn set_load_error(&mut self, error: Option<String>) {
+        self.load_error = error;
     }
 
     fn set_lines(&mut self, lines: Arc<Vec<WorkingTreeDiffLine>>) {
@@ -160,6 +168,7 @@ impl DiffPanel {
         self.dirty_file_diff = Some(DirtyFileDiffState {
             file_path: path.clone(),
             is_staged,
+            load_error: None,
             diff_lines: None,
             old_highlight_document: None,
             new_highlight_document: None,
@@ -274,17 +283,25 @@ impl DiffPanel {
         generation: u64,
         result: Result<WorkingTreeDiffResult, crate::services::GitError>,
     ) -> Vec<DiffPanelAction> {
-        let signature = result.as_ref().ok().and_then(|r| r.dirty_signature.clone());
-        let action = super::on_diff_loaded(
+        if let Some(state) = self
+            .dirty_file_diff
+            .as_mut()
+            .filter(|s| s.render_generation == generation)
+        {
+            match &result {
+                Ok(diff) if diff.file_path == state.file_path => {
+                    state.last_signature = diff.dirty_signature.clone()
+                }
+                Err(_) => state.last_signature = None,
+                _ => (),
+            }
+        }
+        super::on_diff_loaded(
             self.force_text_path.as_deref(),
             &mut self.dirty_file_diff,
             &mut self.next_generation,
             generation,
             result,
-        );
-        if let Some(state) = self.dirty_file_diff.as_mut() {
-            state.last_signature = signature;
-        }
-        action
+        )
     }
 }

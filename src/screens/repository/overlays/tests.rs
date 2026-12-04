@@ -831,6 +831,7 @@ fn migrated_complex_dialogs_open_as_toolbar_dialogs() {
             tag_name_input: String::new(),
         }),
         conflict_checkout::dialog(conflict_checkout::State {
+            different_upstream: None,
             branch_name: "main".into(),
             remote_ref: "origin/main".into(),
             new_branch_input: String::new(),
@@ -864,6 +865,7 @@ fn migrated_complex_dialogs_open_as_toolbar_dialogs() {
 fn toolbar_dialog_context_snapshot_exposes_conflict_checkout_controls_and_buttons() {
     let mut m = OverlayManager::new();
     m.open_toolbar_dialog(conflict_checkout::dialog(conflict_checkout::State {
+        different_upstream: None,
         branch_name: "main".into(),
         remote_ref: "origin/main".into(),
         new_branch_input: "main-local".into(),

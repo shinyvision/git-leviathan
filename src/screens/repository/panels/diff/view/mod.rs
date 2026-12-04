@@ -53,6 +53,7 @@ use styles::{diff_scrollbar_style, save_button_style, DIFF_SCROLLBAR_WIDTH};
 pub(in crate::screens::repository) struct DiffViewModel<'a> {
     pub(in crate::screens::repository) file_path: &'a str,
     pub(in crate::screens::repository) render_data: Option<Arc<DiffCanvasData>>,
+    pub(in crate::screens::repository) load_error: Option<&'a str>,
     pub(in crate::screens::repository) selection: Option<DiffSelection>,
     pub(in crate::screens::repository) scroll_y: f32,
     pub(in crate::screens::repository) shift_held: bool,
@@ -184,6 +185,7 @@ pub(in crate::screens::repository) fn diff_center_view<'a>(
     let DiffViewModel {
         file_path,
         render_data,
+        load_error,
         selection,
         scroll_y,
         shift_held,
@@ -194,7 +196,19 @@ pub(in crate::screens::repository) fn diff_center_view<'a>(
 
     let header_container = diff_header(file_path, grammar_status.map(grammar_status_badge), None);
 
-    let body: Element<'_, Message> = if render_data
+    let body: Element<'_, Message> = if let Some(reason) = load_error {
+        container(
+            column![
+                text("Could not load diff").size(theme::FONT_MD),
+                text(reason).size(theme::FONT_SM)
+            ]
+            .spacing(8),
+        )
+        .padding(12)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    } else if render_data
         .as_ref()
         .is_some_and(|data| data.rows().is_empty())
     {

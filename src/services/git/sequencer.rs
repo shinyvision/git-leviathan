@@ -131,14 +131,13 @@ pub(super) struct InPlaceBaseline {
 
 impl InPlaceBaseline {
     pub fn capture(service: &GitService) -> Result<Self, GitError> {
-        let head = service
-            .repo
-            .head()
-            .and_then(|h| h.peel_to_commit())
-            .map_err(|e| super::helpers::wrap_git2_error("read in-place baseline", e))?;
+        let head_tree = super::effective_trees::EffectiveTrees::new(&service.repo)?
+            .head_tree_id()?
+            .ok_or_else(|| GitError::Other("in-place operation requires a commit".into()))?
+            .to_string();
         let mut baseline = Self {
-            index: head.tree_id().to_string(),
-            worktree: head.tree_id().to_string(),
+            index: head_tree.clone(),
+            worktree: head_tree,
             backup: None,
         };
         let output = super::autostash::stash_command(
@@ -217,13 +216,10 @@ impl InPlaceBaseline {
     }
 
     fn restore(&self, service: &GitService, paths: &[String]) -> Result<(), GitError> {
-        let tree = service
-            .repo
-            .find_tree(
-                Oid::from_str(&self.worktree)
-                    .map_err(|e| super::helpers::wrap_git2_error("parse original tree", e))?,
-            )
-            .map_err(|e| super::helpers::wrap_git2_error("open original tree", e))?;
+        let view = super::effective_trees::EffectiveTrees::new(&service.repo)?;
+        let oid = Oid::from_str(&self.worktree)
+            .map_err(|e| super::helpers::wrap_git2_error("parse original tree", e))?;
+        let tree = view.tree(oid)?;
         let mut present = Vec::new();
         for name in paths {
             if tree.get_path(&super::paths::native(name)).is_ok()
