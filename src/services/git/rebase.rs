@@ -18,8 +18,8 @@ pub(super) fn rebase_current_onto(
     source_branch: &str,
     target_ref: &str,
 ) -> Result<(), GitError> {
-    let source_branch = source_branch.trim();
-    let target_ref = target_ref.trim();
+    let source_branch = source_branch.trim_ascii();
+    let target_ref = target_ref.trim_ascii();
 
     if source_branch.is_empty() || target_ref.is_empty() {
         return Err(GitError::EmptyBranchName);

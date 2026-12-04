@@ -15,8 +15,8 @@ pub(super) fn merge_branch_into(
     source_branch: &str,
     target_branch: &str,
 ) -> Result<BranchMergeStatus, GitError> {
-    let source_branch = source_branch.trim();
-    let target_branch = target_branch.trim();
+    let source_branch = source_branch.trim_ascii();
+    let target_branch = target_branch.trim_ascii();
 
     if source_branch.is_empty() || target_branch.is_empty() {
         return Err(GitError::EmptyBranchName);

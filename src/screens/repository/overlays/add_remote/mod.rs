@@ -46,7 +46,7 @@ impl State {
     }
 
     pub(crate) fn can_submit(&self) -> bool {
-        !self.submitting && !self.name.trim().is_empty() && !self.pull_url.trim().is_empty()
+        !self.submitting && !self.name.trim_ascii().is_empty() && !self.pull_url.trim().is_empty()
     }
 
     pub(crate) fn slide_offset(&self) -> f32 {

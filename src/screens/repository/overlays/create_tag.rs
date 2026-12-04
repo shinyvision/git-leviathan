@@ -95,5 +95,5 @@ pub(crate) fn refresh_enabled(dialog: &mut Dialog) {
         return;
     }
     let tag_name = tag_name_input(dialog).unwrap_or_default();
-    dialog.set_button_enabled(CONFIRM_BUTTON_ID, !tag_name.trim().is_empty());
+    dialog.set_button_enabled(CONFIRM_BUTTON_ID, !tag_name.trim_ascii().is_empty());
 }

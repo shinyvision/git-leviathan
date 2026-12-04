@@ -139,6 +139,28 @@ pub(super) fn run_git_command(
 }
 
 fn configure_git_process(command: &mut Command) -> &mut Command {
+    // The selected tab supplies the repository. A launcher or parent Git
+    // hook may export paths to a completely different worktree and index.
+    // Keep overrides set by this operation, such as a private preview index.
+    for key in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_QUARANTINE_PATH",
+        "GIT_SHALLOW_FILE",
+        "GIT_GRAFT_FILE",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_CONFIG",
+    ] {
+        if !command.get_envs().any(|(name, _)| name == key) {
+            command.env_remove(key);
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

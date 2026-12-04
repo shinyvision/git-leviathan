@@ -8,7 +8,7 @@ pub fn validate_branch_name<'a>(
     branch_name: &str,
     existing_branches: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), GitError> {
-    let name = branch_name.trim();
+    let name = branch_name.trim_ascii();
 
     if name.is_empty() {
         return Err(GitError::EmptyBranchName);

@@ -856,9 +856,9 @@ fn selected_remote_ref(args: &Value, remote: Option<&str>, branch: &str) -> Opti
         );
     }
     remote
-        .map(str::trim)
+        .map(str::trim_ascii)
         .filter(|name| !name.is_empty())
-        .map(|name| format!("{name}/{}", branch.trim()))
+        .map(|name| format!("{name}/{}", branch.trim_ascii()))
 }
 
 fn delete_branch(args: &Value) -> Result<CoreCommandAction, String> {
@@ -1068,7 +1068,7 @@ fn string_list_arg(args: &Value, key: &str) -> Vec<String> {
         .map(|value| {
             value
                 .split(',')
-                .map(str::trim)
+                .map(str::trim_ascii)
                 .filter(|value| !value.is_empty())
                 .map(str::to_string)
                 .collect()

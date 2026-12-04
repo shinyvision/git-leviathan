@@ -82,7 +82,7 @@ impl State {
     /// replaced with `-` so `feat/foo` becomes a single dir component
     /// `<prefix>/feat-foo` instead of a nested `<prefix>/feat/foo`.
     pub(crate) fn derived_default_dir(&self) -> String {
-        let trimmed = self.branch_name.trim();
+        let trimmed = self.branch_name.trim_ascii();
         if trimmed.is_empty() || self.default_dir_prefix.is_empty() {
             String::new()
         } else {
@@ -130,7 +130,7 @@ impl State {
     pub(crate) fn can_submit(&self) -> bool {
         if self.submitting
             || self.reference.is_none()
-            || self.branch_name.trim().is_empty()
+            || self.branch_name.trim_ascii().is_empty()
             || self.working_dir.trim().is_empty()
         {
             return false;

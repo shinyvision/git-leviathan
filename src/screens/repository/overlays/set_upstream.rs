@@ -34,7 +34,7 @@ impl State {
         available_remotes: Vec<String>,
     ) -> Self {
         let available_remotes = normalized_remotes(&proposed_remote_name, available_remotes);
-        let proposed_remote_name = proposed_remote_name.trim();
+        let proposed_remote_name = proposed_remote_name.trim_ascii();
         let selected_remote_name = available_remotes
             .iter()
             .find(|remote| remote.as_str() == proposed_remote_name)
@@ -176,10 +176,10 @@ pub(crate) fn refresh_enabled(dialog: &mut Dialog) {
     let can_submit = !is_submitting(dialog)
         && selected_remote_name(dialog)
             .as_deref()
-            .is_some_and(|remote| !remote.trim().is_empty())
+            .is_some_and(|remote| !remote.trim_ascii().is_empty())
         && remote_branch_input(dialog)
             .as_deref()
-            .is_some_and(|branch| !branch.trim().is_empty());
+            .is_some_and(|branch| !branch.trim_ascii().is_empty());
     dialog.set_button_enabled(CONFIRM_BUTTON_ID, can_submit);
 }
 
@@ -218,7 +218,7 @@ fn normalized_remotes(proposed_remote_name: &str, available_remotes: Vec<String>
 }
 
 fn push_unique_remote(remotes: &mut Vec<String>, remote_name: &str) {
-    let remote_name = remote_name.trim();
+    let remote_name = remote_name.trim_ascii();
     if remote_name.is_empty() || remotes.iter().any(|remote| remote == remote_name) {
         return;
     }

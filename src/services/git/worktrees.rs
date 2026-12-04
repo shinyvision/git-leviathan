@@ -98,7 +98,7 @@ fn registered_worktrees(service: &GitService) -> Result<Vec<(WorktreeInfo, PathB
             GitError::Other(format!("read HEAD for worktree '{}': {e}", path.display()))
         })?;
         let (head_hash, branch_name) =
-            if let Some(reference) = head.trim_end().strip_prefix("ref: ") {
+            if let Some(reference) = head.trim_end_matches(['\r', '\n']).strip_prefix("ref: ") {
                 let hash = primary
                     .refname_to_id(reference)
                     .map(|id| id.to_string())
@@ -112,7 +112,7 @@ fn registered_worktrees(service: &GitService) -> Result<Vec<(WorktreeInfo, PathB
                 )
             } else {
                 (
-                    head.trim_end().to_owned(),
+                    head.trim_end_matches(['\r', '\n']).to_owned(),
                     reserved_branch(&admin).unwrap_or_else(|| "HEAD".into()),
                 )
             };
@@ -198,14 +198,14 @@ fn reserved_branch(admin: &Path) -> Option<String> {
         .into_iter()
         .find_map(|name| std::fs::read_to_string(admin.join(name)).ok())
         .and_then(|name| {
-            name.trim_end()
+            name.trim_end_matches(['\r', '\n'])
                 .strip_prefix("refs/heads/")
                 .map(str::to_owned)
         })
         .or_else(|| {
             std::fs::read_to_string(admin.join("BISECT_START"))
                 .ok()
-                .map(|name| name.trim_end().to_owned())
+                .map(|name| name.trim_end_matches(['\r', '\n']).to_owned())
                 .filter(|name| {
                     git2::Branch::name_is_valid(name).unwrap_or(false)
                         && git2::Oid::from_str(name).is_err()

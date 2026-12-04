@@ -15,7 +15,7 @@ pub(super) fn create_tag(
     tag_name: &str,
     target_hash: &str,
 ) -> Result<(), GitError> {
-    let tag_name = tag_name.trim();
+    let tag_name = tag_name.trim_ascii();
     if tag_name.is_empty() {
         return Err(GitError::Other("tag name is empty".to_string()));
     }

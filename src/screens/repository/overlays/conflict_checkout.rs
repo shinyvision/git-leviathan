@@ -126,5 +126,5 @@ pub(crate) fn refresh_enabled(dialog: &mut Dialog) {
         return;
     }
     let branch_name = new_branch_input(dialog).unwrap_or_default();
-    dialog.set_button_enabled(CREATE_BUTTON_ID, !branch_name.trim().is_empty());
+    dialog.set_button_enabled(CREATE_BUTTON_ID, !branch_name.trim_ascii().is_empty());
 }

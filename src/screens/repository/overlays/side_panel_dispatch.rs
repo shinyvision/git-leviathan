@@ -52,7 +52,7 @@ pub(super) fn dispatch(
             let Some(state) = manager.as_add_remote_mut() else {
                 return DialogDispatch::Task(Task::none());
             };
-            let name = state.name.trim().to_string();
+            let name = state.name.trim_ascii().to_string();
             let pull_url = state.pull_url.trim().to_string();
             let push_url = state.push_url.trim().to_string();
             if name.is_empty() || pull_url.is_empty() {
@@ -160,7 +160,7 @@ pub(super) fn dispatch(
                 .as_ref()
                 .map(|r| r.git_ref())
                 .unwrap_or_default();
-            let branch_name = state.branch_name.trim().to_string();
+            let branch_name = state.branch_name.trim_ascii().to_string();
             let working_dir = std::path::PathBuf::from(state.working_dir.trim());
             let Some(operation_id) = ctx.operations.begin_write() else {
                 return DialogDispatch::Task(Task::none());

@@ -444,7 +444,7 @@ fn configured_push_remote(
 }
 
 fn resolve_explicit_local_branch(service: &GitService, ref_name: &str) -> Result<String, GitError> {
-    let ref_name = ref_name.trim();
+    let ref_name = ref_name.trim_ascii();
     if ref_name.is_empty() {
         return Err(GitError::EmptyBranchName);
     }

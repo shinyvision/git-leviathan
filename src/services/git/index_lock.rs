@@ -14,9 +14,7 @@ pub(super) struct LockedIndex {
 impl LockedIndex {
     pub fn begin(repo: &git2::Repository) -> Result<Self, GitError> {
         let dir = command_dir(repo)?;
-        let index = std::env::var_os("GIT_INDEX_FILE")
-            .map(|p| Path::new(&dir).join(p))
-            .unwrap_or_else(|| repo.path().join("index"));
+        let index = repo.path().join("index");
         let mut filename = index
             .file_name()
             .ok_or_else(|| GitError::Other("invalid Git index path".into()))?

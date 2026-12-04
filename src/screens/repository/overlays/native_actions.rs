@@ -406,7 +406,7 @@ pub(super) fn confirm_rename_branch(
     };
     let new_name = rename_branch::new_name_input(dialog)
         .unwrap_or_default()
-        .trim()
+        .trim_ascii()
         .to_string();
     if new_name.is_empty() || new_name == old_name {
         manager.close();
@@ -456,7 +456,7 @@ pub(super) fn confirm_create_branch(
     };
     let branch_name = create_branch::branch_name_input(dialog)
         .unwrap_or_default()
-        .trim()
+        .trim_ascii()
         .to_string();
     let Some(commit_hash) = create_branch::commit_hash(dialog) else {
         return DialogDispatch::Task(Task::none());
@@ -507,7 +507,7 @@ pub(super) fn confirm_conflict_create_branch(
     };
     let new_name = conflict_checkout::new_branch_input(dialog)
         .unwrap_or_default()
-        .trim()
+        .trim_ascii()
         .to_string();
     if new_name.is_empty() {
         return DialogDispatch::Task(Task::none());
@@ -602,11 +602,11 @@ pub(super) fn confirm_set_upstream(
     };
     let remote_branch = set_upstream::remote_branch_input(dialog)
         .unwrap_or_default()
-        .trim()
+        .trim_ascii()
         .to_string();
     let remote_name = set_upstream::selected_remote_name(dialog)
         .unwrap_or_default()
-        .trim()
+        .trim_ascii()
         .to_string();
     if remote_branch.is_empty() || remote_name.is_empty() {
         return DialogDispatch::Task(Task::none());
@@ -714,7 +714,7 @@ pub(super) fn confirm_create_tag(
     };
     let tag_name = create_tag::tag_name_input(dialog)
         .unwrap_or_default()
-        .trim()
+        .trim_ascii()
         .to_string();
     let Some(commit_hash) = create_tag::commit_hash(dialog) else {
         return DialogDispatch::Task(Task::none());

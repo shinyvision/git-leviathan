@@ -720,6 +720,72 @@ mod tests {
     }
 
     #[test]
+    fn branch_actions_keep_legal_unicode_whitespace_in_names() {
+        let (temp, repo) = init_test_repo("unicode_ref_names");
+        let current = repo.head().unwrap().shorthand().unwrap().to_owned();
+        let plain = "topic";
+        let selected = "topic\u{a0}";
+        create_branch(&repo, plain);
+        write_file(&temp.path, "tracked.txt", "selected tip\n");
+        let id = commit_all(&repo, "selected tip");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        service
+            .create_branch_at_commit(selected, &id.to_string())
+            .unwrap();
+        service.checkout_branch(selected).unwrap();
+        assert_eq!(service.current_branch_name().as_deref(), Some(selected));
+        assert_eq!(repo.head().unwrap().target(), Some(id));
+        service.checkout_branch(&current).unwrap();
+        service.delete_branch(selected, false, false).unwrap();
+        assert!(repo.find_branch(plain, git2::BranchType::Local).is_ok());
+        assert!(repo.find_branch(selected, git2::BranchType::Local).is_err());
+    }
+
+    #[test]
+    fn staging_uses_selected_repository_despite_inherited_git_paths() {
+        const CHILD_REPO: &str = "LEVIATHAN_TEST_SELECTED_GIT_REPO";
+        if let Ok(path) = std::env::var(CHILD_REPO) {
+            let mut service = GitService::open(&path).unwrap();
+            let status = service.load_dirty_snapshot().unwrap();
+            assert_eq!(status.unstaged_files.len(), 1);
+            assert_eq!(status.unstaged_files[0].path, "selected.txt");
+            let index = index_lock::LockedIndex::begin(&service.repo).unwrap();
+            assert_eq!(index.path().parent(), Some(service.repo.path()));
+            drop(index);
+            service.stage_all_dirty_changes().unwrap();
+            return;
+        }
+
+        let (selected, selected_repo) = init_test_repo("selected_tab");
+        let (other, other_repo) = init_test_repo("launcher_repo");
+        write_file(&selected.path, "selected.txt", "selected draft");
+        write_file(&other.path, "other.txt", "launcher draft");
+        let other_index = other_repo.path().join("index");
+        let before = fs::read(&other_index).unwrap();
+        // Isolate environment changes from concurrently running tests.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "staging_uses_selected_repository_despite_inherited_git_paths",
+                "--nocapture",
+            ])
+            .env(CHILD_REPO, &selected.path)
+            .env("GIT_DIR", other_repo.path())
+            .env("GIT_WORK_TREE", &other.path)
+            .env("GIT_INDEX_FILE", &other_index)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut index = selected_repo.index().unwrap();
+        index.read(true).unwrap();
+        assert!(index.get_path(Path::new("selected.txt"), 0).is_some());
+        assert_eq!(fs::read(other_index).unwrap(), before);
+    }
+
+    #[test]
     fn delete_branch_removes_local_branch_ref() {
         let (temp_repo, repo) = init_test_repo("delete_local_branch");
         create_branch(&repo, "feature/delete-me");

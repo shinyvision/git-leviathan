@@ -22,7 +22,7 @@ pub(super) fn checkout_remote_branch(
     service: &mut GitService,
     branch_name: &str,
 ) -> Result<CheckoutRemoteBranchResult, GitError> {
-    let branch_name = branch_name.trim();
+    let branch_name = branch_name.trim_ascii();
 
     let (remote_ref, remote_oid) = resolve_remote_branch_input(service, branch_name)?
         .ok_or_else(|| GitError::RemoteBranchNotFound(branch_name.to_string()))?;
@@ -94,7 +94,7 @@ pub(super) fn create_branch_from_remote_ref_and_checkout(
     new_name: &str,
     remote_ref: &str,
 ) -> Result<(), GitError> {
-    let new_name = new_name.trim();
+    let new_name = new_name.trim_ascii();
     if new_name.is_empty() {
         return Err(GitError::EmptyBranchName);
     }
@@ -117,7 +117,7 @@ pub(super) fn create_branch_at_commit(
     branch_name: &str,
     commit_hash: &str,
 ) -> Result<(), GitError> {
-    let branch_name = branch_name.trim();
+    let branch_name = branch_name.trim_ascii();
     if branch_name.is_empty() {
         return Err(GitError::EmptyBranchName);
     }
@@ -153,7 +153,7 @@ pub(super) fn delete_branch(
     is_remote: bool,
     force: bool,
 ) -> Result<(), GitError> {
-    let branch_name = branch_name.trim();
+    let branch_name = branch_name.trim_ascii();
     if branch_name.is_empty() {
         return Err(GitError::EmptyBranchName);
     }
@@ -193,8 +193,8 @@ pub(super) fn rename_branch(
     new_name: &str,
     is_remote: bool,
 ) -> Result<(), GitError> {
-    let old_name = old_name.trim();
-    let new_name = new_name.trim();
+    let old_name = old_name.trim_ascii();
+    let new_name = new_name.trim_ascii();
 
     if old_name.is_empty() {
         return Err(GitError::EmptyBranchName);
@@ -239,7 +239,7 @@ pub(super) fn delete_branch_all(
     branch_name: &str,
     selected_remote: Option<&str>,
 ) -> Result<(), GitError> {
-    let branch_name = branch_name.trim();
+    let branch_name = branch_name.trim_ascii();
     if branch_name.is_empty() {
         return Err(GitError::EmptyBranchName);
     }
@@ -292,7 +292,7 @@ pub(super) fn delete_branch_all(
 }
 
 pub(super) fn checkout_branch(service: &mut GitService, branch_name: &str) -> Result<(), GitError> {
-    let branch_name = branch_name.trim();
+    let branch_name = branch_name.trim_ascii();
     if branch_name.is_empty() {
         return Err(GitError::EmptyBranchName);
     }
@@ -378,7 +378,7 @@ fn resolve_remote_branch_input(
     service: &GitService,
     remote_ref_or_branch_name: &str,
 ) -> Result<Option<(String, git2::Oid)>, GitError> {
-    let input = remote_ref_or_branch_name.trim();
+    let input = remote_ref_or_branch_name.trim_ascii();
     let (candidate, is_qualified_ref) = remote_ref_candidate(input);
 
     if let Some(source) = resolve_exact_remote_ref(service, candidate)? {
@@ -477,7 +477,7 @@ fn resolve_remote_ref_oid(
     remote_ref: &str,
 ) -> Result<(String, git2::Oid), GitError> {
     resolve_remote_branch_input(service, remote_ref)?
-        .ok_or_else(|| GitError::RemoteBranchNotFound(remote_ref.trim().to_string()))
+        .ok_or_else(|| GitError::RemoteBranchNotFound(remote_ref.trim_ascii().to_string()))
 }
 
 fn remote_ref_candidate(input: &str) -> (&str, bool) {
@@ -927,8 +927,8 @@ pub(super) fn fast_forward_branch_to_branch(
     source_branch: &str,
     target_branch: &str,
 ) -> Result<(), GitError> {
-    let source_branch = source_branch.trim();
-    let target_branch = target_branch.trim();
+    let source_branch = source_branch.trim_ascii();
+    let target_branch = target_branch.trim_ascii();
     if source_branch.is_empty() || target_branch.is_empty() {
         return Err(GitError::EmptyBranchName);
     }

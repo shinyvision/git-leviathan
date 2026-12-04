@@ -15,8 +15,8 @@ pub const BRANCH_POPOUT_RADIUS: f32 = 6.0;
 pub const BRANCH_LABEL_INSET_X: u16 = 6;
 
 pub(crate) fn remote_ref_name(remote_name: Option<&str>, branch_name: &str) -> Option<String> {
-    let remote = remote_name?.trim();
-    let branch = branch_name.trim();
+    let remote = remote_name?.trim_ascii();
+    let branch = branch_name.trim_ascii();
     if remote.is_empty() || branch.is_empty() {
         return None;
     }

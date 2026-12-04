@@ -24,9 +24,7 @@ pub(super) fn with_backup(
     let workdir = Path::new(&dir);
     let mut roots = BTreeMap::new();
     collect_checkout_paths(&dir, old, new, recurse, &mut roots)?;
-    let index = std::env::var_os("GIT_INDEX_FILE")
-        .map(|p| workdir.join(p))
-        .unwrap_or_else(|| repo.path().join("index"));
+    let index = repo.path().join("index");
     let old_index = match fs::read(&index) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,

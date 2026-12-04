@@ -136,5 +136,5 @@ pub(crate) fn refresh_enabled(dialog: &mut Dialog) {
         return;
     }
     let new_name = new_name_input(dialog).unwrap_or_default();
-    dialog.set_button_enabled(CONFIRM_BUTTON_ID, !new_name.trim().is_empty());
+    dialog.set_button_enabled(CONFIRM_BUTTON_ID, !new_name.trim_ascii().is_empty());
 }

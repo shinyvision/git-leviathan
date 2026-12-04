@@ -3,7 +3,7 @@ use super::GitService;
 use crate::services::git_error::GitError;
 
 pub(super) fn ensure_remote_exists(service: &GitService, name: &str) -> Result<(), GitError> {
-    if name.trim().is_empty() {
+    if name.trim_ascii().is_empty() {
         return Err(GitError::Other("remote name cannot be empty".into()));
     }
     let names = service
@@ -23,7 +23,7 @@ pub(super) fn add_remote(
     pull_url: &str,
     push_url: &str,
 ) -> Result<(), GitError> {
-    let name = name.trim();
+    let name = name.trim_ascii();
     let pull_url = pull_url.trim();
     let push_url = push_url.trim();
 

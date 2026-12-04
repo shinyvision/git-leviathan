@@ -151,7 +151,7 @@ fn available_remote_names(screen: &RepositoryScreen, proposed_remote_name: &str)
 }
 
 fn push_unique_remote(remotes: &mut Vec<String>, remote_name: &str) {
-    let remote_name = remote_name.trim();
+    let remote_name = remote_name.trim_ascii();
     if remote_name.is_empty() || remotes.iter().any(|remote| remote == remote_name) {
         return;
     }
