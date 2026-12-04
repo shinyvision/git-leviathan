@@ -309,6 +309,7 @@ fn center_write_intent(action: &CenterAction) -> Option<GitWriteIntent> {
         | CenterAction::StashCreateRequested
         | CenterAction::StashApplyRequested { .. }
         | CenterAction::StashPopRequested { .. }
+        | CenterAction::StashPopByIndex { .. }
         | CenterAction::SquashCommitsRequested { .. }
         | CenterAction::SquashSelectedCommitsRequested
         | CenterAction::PushTagRequested { .. } => Some(GitWriteIntent::Normal),

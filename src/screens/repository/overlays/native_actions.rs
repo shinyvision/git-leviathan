@@ -105,22 +105,10 @@ pub(super) fn confirm_stash_delete(
     let Some(ctx) = ctx else {
         return DialogDispatch::Task(Task::none());
     };
-    let Some(stash_index) = manager
+    let Some(stash_hash) = manager
         .toolbar_dialog
         .as_ref()
-        .and_then(stash_delete::stash_index)
-    else {
-        return DialogDispatch::Task(Task::none());
-    };
-    // Resolve the stash's stable commit hash from the current sections so a
-    // shifted index (auto-stash pushed/popped since the dialog opened) can't
-    // drop the wrong stash.
-    let Some(stash_hash) = ctx
-        .sidebar_sections
-        .iter()
-        .flat_map(|section| section.stashes.iter())
-        .find(|stash| stash.stash_index == stash_index)
-        .map(|stash| stash.hash.clone())
+        .and_then(stash_delete::stash_hash)
     else {
         return DialogDispatch::Task(Task::none());
     };

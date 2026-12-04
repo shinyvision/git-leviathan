@@ -276,6 +276,7 @@ impl DiffPanel {
     ) -> Vec<DiffPanelAction> {
         let signature = result.as_ref().ok().and_then(|r| r.dirty_signature.clone());
         let action = super::on_diff_loaded(
+            self.force_text_path.as_deref(),
             &mut self.dirty_file_diff,
             &mut self.next_generation,
             generation,

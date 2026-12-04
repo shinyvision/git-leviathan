@@ -549,11 +549,8 @@ pub(in crate::screens::repository) fn update(
                 },
             )
         }
-        CenterAction::StashApplyRequested { stash_index } => {
+        CenterAction::StashApplyRequested { stash_hash } => {
             ctx.data.branch_popout.close_context_menu();
-            let Some(stash_hash) = ctx.data.stash_hash_for_index(stash_index) else {
-                return Task::none();
-            };
             let Some(operation_id) = ctx.data.operations.begin_write() else {
                 return Task::none();
             };
@@ -576,11 +573,19 @@ pub(in crate::screens::repository) fn update(
                 },
             )
         }
-        CenterAction::StashPopRequested { stash_index } => {
-            ctx.data.branch_popout.close_context_menu();
+        CenterAction::StashPopByIndex { stash_index } => {
             let Some(stash_hash) = ctx.data.stash_hash_for_index(stash_index) else {
                 return Task::none();
             };
+            update(
+                panel,
+                detail_panel,
+                CenterAction::StashPopRequested { stash_hash },
+                ctx,
+            )
+        }
+        CenterAction::StashPopRequested { stash_hash } => {
+            ctx.data.branch_popout.close_context_menu();
             let Some(operation_id) = ctx.data.operations.begin_write() else {
                 return Task::none();
             };
@@ -604,13 +609,13 @@ pub(in crate::screens::repository) fn update(
             )
         }
         CenterAction::StashDeleteRequested {
-            stash_index,
+            stash_hash,
             display_name,
         } => {
             ctx.data.branch_popout.close_context_menu();
             ctx.overlay_manager
                 .open_toolbar_dialog(stash_delete::dialog(stash_delete::State {
-                    stash_index,
+                    stash_hash,
                     display_name,
                 }));
             panel.restore_center_list_scroll()
@@ -890,6 +895,7 @@ fn action_focuses_center(action: &CenterAction) -> bool {
             | CenterAction::StashCreateRequested
             | CenterAction::StashApplyRequested { .. }
             | CenterAction::StashPopRequested { .. }
+            | CenterAction::StashPopByIndex { .. }
             | CenterAction::StashDeleteRequested { .. }
             | CenterAction::CreateBranchHereRequested { .. }
             | CenterAction::SquashCommitsRequested { .. }

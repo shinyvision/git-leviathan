@@ -135,6 +135,7 @@ impl DiffPanel {
         result: Result<WorkingTreeDiffResult, crate::services::GitError>,
     ) -> Vec<DiffPanelAction> {
         super::on_diff_loaded(
+            self.force_text_path.as_deref(),
             &mut self.merged_file_diff,
             &mut self.next_generation,
             generation,

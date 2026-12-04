@@ -10,9 +10,9 @@
 //! hook prints, or the fact that it failed, is published as a `HookReport` for
 //! the app to show.
 
+use super::notice::GitNotice;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{LazyLock, Mutex};
 
 use git2::{Oid, Repository};
 
@@ -98,7 +98,7 @@ pub struct HookReport {
 pub(super) fn run(repo: &Repository, hook: PostHook) {
     if let Some(report) = execute(repo, &hook) {
         if !report.succeeded || !report.output.is_empty() {
-            publish(report);
+            GitNotice::Hook(report).publish();
         }
     }
 }
@@ -213,28 +213,6 @@ fn strip_ansi(text: &str) -> String {
         }
     }
     out
-}
-
-struct ReportBus {
-    tx: tokio::sync::mpsc::UnboundedSender<HookReport>,
-    rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<HookReport>>>,
-}
-
-static REPORT_BUS: LazyLock<ReportBus> = LazyLock::new(|| {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    ReportBus {
-        tx,
-        rx: Mutex::new(Some(rx)),
-    }
-});
-
-fn publish(report: HookReport) {
-    let _ = REPORT_BUS.tx.send(report);
-}
-
-/// Hand out the receiver of hook reports. Only the first call gets it.
-pub fn take_hook_report_receiver() -> Option<tokio::sync::mpsc::UnboundedReceiver<HookReport>> {
-    REPORT_BUS.rx.lock().ok().and_then(|mut guard| guard.take())
 }
 
 #[cfg(all(test, unix))]

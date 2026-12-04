@@ -9,6 +9,7 @@ mod hooks;
 mod loader;
 mod media_diff;
 mod merge;
+mod notice;
 pub(super) mod process;
 mod push;
 mod rebase;
@@ -16,6 +17,7 @@ mod refs;
 mod remotes;
 mod revert;
 mod reword;
+mod rewrite;
 mod squash;
 mod stashes;
 mod tags;
@@ -35,8 +37,9 @@ pub use checkout::ResetMode;
 pub use conflict_resolution::{
     ConflictBlock, ConflictResolutionResult, ModifyDeleteConflict, ModifyDeleteConflictChoice,
 };
-pub use hooks::{take_hook_report_receiver, HookReport};
+pub use hooks::HookReport;
 pub use media_diff::MediaDiffRequest;
+pub use notice::{take_git_notice_receiver, GitNotice};
 pub use process::{kill_running_fetch_processes, kill_running_git_processes};
 pub use push::{PushOutcome, PushTarget};
 pub use rebase::RebaseAction;

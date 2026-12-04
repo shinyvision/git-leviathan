@@ -840,6 +840,7 @@ fn grammar_status_view(mut statuses: Vec<DiffGrammarStatusView>) -> Option<DiffG
 /// stores the diff lines and returns the render-build action the caller should
 /// dispatch. Syntax spans are materialized lazily from visible-line requests.
 pub(in crate::screens::repository) fn on_diff_loaded<S: DiffLoadMode>(
+    force_text_path: Option<&str>,
     slot: &mut Option<S>,
     next_generation: &mut u64,
     generation: u64,
@@ -859,7 +860,11 @@ pub(in crate::screens::repository) fn on_diff_loaded<S: DiffLoadMode>(
         span.finish_with("applied", false);
         return Vec::new();
     }
-    if let Some(kind) = diff_result.fallbacks.media_kind() {
+    if let Some(kind) = diff_result
+        .fallbacks
+        .media_kind()
+        .filter(|_| force_text_path != Some(state.file_path()))
+    {
         // Binary content that sniffs as media behind a non-media extension:
         // hand over to the media viewer instead of rendering a "binary" diff.
         span.finish_with("applied", "media");

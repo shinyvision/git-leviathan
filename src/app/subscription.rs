@@ -75,7 +75,7 @@ pub fn build(app: &App) -> Subscription<Message> {
 
     let sigterm_sub = Subscription::run(sigterm_stream);
     let eager_grammar_install_sub = Subscription::run(eager_grammar_install_stream);
-    let hook_report_sub = Subscription::run(hook_report_stream);
+    let git_notice_sub = Subscription::run(git_notice_stream);
 
     let mut subs = vec![
         app_events,
@@ -85,7 +85,7 @@ pub fn build(app: &App) -> Subscription<Message> {
         plugin_runtime_sub,
         sigterm_sub,
         eager_grammar_install_sub,
-        hook_report_sub,
+        git_notice_sub,
     ];
     subs.extend(file_watcher_subs);
 
@@ -144,15 +144,25 @@ fn eager_grammar_install_stream() -> impl iced::futures::Stream<Item = Message> 
     )
 }
 
-fn hook_report_stream() -> impl iced::futures::Stream<Item = Message> {
+fn git_notice_stream() -> impl iced::futures::Stream<Item = Message> {
     iced::stream::channel(
         16,
         |mut sender: iced::futures::channel::mpsc::Sender<Message>| async move {
-            let Some(mut rx) = crate::services::take_hook_report_receiver() else {
+            let Some(mut rx) = crate::services::take_git_notice_receiver() else {
                 return;
             };
             while let Some(report) = rx.recv().await {
-                let _ = sender.try_send(Message::App(AppMessage::HookReported(report)));
+                use crate::services::GitNotice;
+                use iced::futures::SinkExt;
+                let message = match report {
+                    GitNotice::Hook(report) => Message::App(AppMessage::HookReported(report)),
+                    GitNotice::StashRetained(reason) => Message::show_toast(
+                        crate::toast::ToastData::error("Local changes kept in stash", reason),
+                    ),
+                };
+                if sender.send(message).await.is_err() {
+                    break;
+                }
             }
         },
     )

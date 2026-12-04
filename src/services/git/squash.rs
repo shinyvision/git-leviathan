@@ -1,191 +1,64 @@
-use super::autostash::{maybe_stash_workdir, restore_stash};
-use super::helpers::{find_commit_or, find_reference_or, wrap_git2_error};
-use super::hooks::{self, PostHook, RewriteCommand};
+use super::helpers::{find_commit_or, wrap_git2_error};
+use super::rewrite::BranchRewrite;
 use super::GitService;
-use crate::services::git_error::GitError;
+use crate::services::GitError;
 
 pub(super) fn squash_commits(
     service: &mut GitService,
     hashes: Vec<String>,
 ) -> Result<(), GitError> {
     if hashes.len() < 2 {
-        return Err(GitError::Other(
-            "need at least 2 commits to squash".to_string(),
-        ));
+        return Err(GitError::Other("need at least 2 commits to squash".into()));
     }
-
     let repo = &service.repo;
-
-    let head_ref_name = repo
-        .head()
-        .ok()
-        .and_then(|h| h.name().map(|s| s.to_string()));
-    let head_name = head_ref_name
-        .as_deref()
-        .ok_or_else(|| GitError::Other("cannot squash with a detached HEAD".to_string()))?;
-    if !repo.head().is_ok_and(|h| h.is_branch()) {
-        return Err(GitError::Other(
-            "cannot squash with a detached HEAD".to_string(),
-        ));
-    }
-
-    let branch_name = repo
-        .head()
-        .ok()
-        .and_then(|h| h.shorthand().map(|s| s.to_string()))
-        .unwrap_or_else(|| "HEAD".to_string());
-
-    let created_stash = maybe_stash_workdir(service, "before squash")?;
-
-    let result = squash_commits_inner(service, hashes, head_name);
-
-    restore_stash(
-        service,
-        created_stash,
-        &format!("squash on {}", branch_name),
-    );
-
-    // Git reports a squash as a rebase that replaced every squashed commit
-    // with the new one.
-    result.map(|rewritten| {
-        hooks::run(
-            &service.repo,
-            PostHook::Rewrite {
-                command: RewriteCommand::Rebase,
-                rewritten,
-            },
-        );
-    })
-}
-
-fn squash_commits_inner(
-    service: &mut GitService,
-    hashes: Vec<String>,
-    head_name: &str,
-) -> Result<Vec<(git2::Oid, git2::Oid)>, GitError> {
-    let repo = &service.repo;
-
-    let commits: Vec<git2::Commit> = hashes
+    let commits = hashes
         .iter()
-        .map(|h| {
-            let oid = git2::Oid::from_str(h)
-                .map_err(|e| GitError::Other(format!("invalid commit hash '{}': {}", h, e)))?;
+        .map(|hash| {
+            let oid =
+                git2::Oid::from_str(hash).map_err(|e| wrap_git2_error("parse commit id", e))?;
             find_commit_or(repo, oid)
         })
-        .collect::<Result<Vec<_>, GitError>>()?;
-
-    let oldest = &commits[commits.len() - 1];
+        .collect::<Result<Vec<_>, _>>()?;
     let newest = &commits[0];
-
-    let parent_of_oldest = oldest
-        .parent(0)
-        .map_err(|e| wrap_git2_error(&format!("read parent of '{}'", oldest.id()), e))?;
-
-    for i in 1..commits.len() {
-        let newer = &commits[i - 1];
-        let older = &commits[i];
-        let older_is_parent_of_newer = (0..newer.parent_count()).any(|p| {
-            newer
-                .parent(p)
-                .map(|pp| pp.id() == older.id())
-                .unwrap_or(false)
-        });
-        if !older_is_parent_of_newer {
-            return Err(GitError::Other(format!(
-                "selected commits are not in a contiguous chain — '{}' is not a parent of '{}'",
-                older.id(),
-                newer.id()
-            )));
+    let rewrite = BranchRewrite::start(repo, newest.id())?;
+    for pair in commits.windows(2) {
+        if pair[0].parent_id(0).ok() != Some(pair[1].id()) {
+            return Err(GitError::Other(
+                "select contiguous commits on the current branch".into(),
+            ));
         }
     }
 
-    let merge_base = repo
-        .merge_base(parent_of_oldest.id(), newest.id())
-        .map_err(|e| wrap_git2_error("find common ancestor", e))?;
-
-    if merge_base != parent_of_oldest.id() {
-        return Err(GitError::Other(
-            "selected commits do not share a common ancestor with the current branch".to_string(),
-        ));
+    // Retain external parents in first-parent order if the range includes merges.
+    let selected: std::collections::HashSet<_> = commits.iter().map(|c| c.id()).collect();
+    let mut parents = Vec::new();
+    for commit in commits.iter().rev() {
+        for parent in commit.parent_ids() {
+            if !selected.contains(&parent)
+                && !parents.iter().any(|p: &git2::Commit| p.id() == parent)
+            {
+                parents.push(find_commit_or(repo, parent)?);
+            }
+        }
     }
-
-    let original_head = repo
-        .head()
-        .and_then(|h| {
-            h.target()
-                .ok_or_else(|| git2::Error::from_str("HEAD has no target"))
-        })
-        .map_err(|e| wrap_git2_error("read HEAD", e))?;
-
-    let mut reference = find_reference_or(repo, head_name)?;
-
-    reference
-        .set_target(
-            parent_of_oldest.id(),
-            "squash: resetting to parent of oldest selected commit",
+    let tree = newest
+        .tree()
+        .map_err(|e| wrap_git2_error("read squash tree", e))?;
+    let signature = repo
+        .signature()
+        .map_err(|e| wrap_git2_error("read git author identity", e))?;
+    let squashed = repo
+        .commit(
+            None,
+            &signature,
+            &signature,
+            &format_squash_message(&commits),
+            &tree,
+            &parents.iter().collect::<Vec<_>>(),
         )
-        .map_err(|e| wrap_git2_error("move branch ref", e))?;
-
-    let result = (|| -> Result<git2::Oid, GitError> {
-        repo.checkout_head(Some(&mut git2::build::CheckoutBuilder::new().force()))
-            .map_err(|e| wrap_git2_error("checkout after squash reset", e))?;
-
-        let newest_tree = newest
-            .tree()
-            .map_err(|e| wrap_git2_error("read newest commit tree", e))?;
-
-        // Use checkout_tree (not index.read_tree) so files deleted by the
-        // squashed commits are actually removed from the workdir. Updating
-        // only the index leaves those files on disk; after commit they
-        // resurface as untracked WIP entries.
-        repo.checkout_tree(
-            newest_tree.as_object(),
-            Some(
-                git2::build::CheckoutBuilder::new()
-                    .force()
-                    .update_index(true),
-            ),
-        )
-        .map_err(|e| wrap_git2_error("apply newest tree to workdir", e))?;
-
-        let mut index = repo.index().map_err(|e| wrap_git2_error("read index", e))?;
-        let tree_oid = index
-            .write_tree()
-            .map_err(|e| wrap_git2_error("write tree", e))?;
-        let tree = repo
-            .find_tree(tree_oid)
-            .map_err(|e| wrap_git2_error("find tree", e))?;
-
-        let combined_message = format_squash_message(&commits);
-
-        let signature = repo
-            .signature()
-            .map_err(|e| wrap_git2_error("read git author identity", e))?;
-
-        let squashed = repo
-            .commit(
-                Some("HEAD"),
-                &signature,
-                &signature,
-                &combined_message,
-                &tree,
-                &[&parent_of_oldest],
-            )
-            .map_err(|e| wrap_git2_error("create squash commit", e))?;
-
-        repo.checkout_head(Some(&mut git2::build::CheckoutBuilder::new().force()))
-            .map_err(|e| wrap_git2_error("update working tree after squash", e))?;
-
-        Ok(squashed)
-    })();
-
-    if result.is_err() {
-        let _ = reference.set_target(original_head, "squash: restoring original HEAD");
-        let _ = repo.checkout_head(Some(&mut git2::build::CheckoutBuilder::new().force()));
-    }
-
-    // Oldest first, the order in which a rebase would have replayed them.
-    result.map(|squashed| commits.iter().rev().map(|c| (c.id(), squashed)).collect())
+        .map_err(|e| wrap_git2_error("create squash commit", e))?;
+    let rewritten = commits.iter().rev().map(|c| (c.id(), squashed)).collect();
+    rewrite.finish(newest.id(), squashed, rewritten, "squash")
 }
 
 fn format_squash_message(commits: &[git2::Commit]) -> String {

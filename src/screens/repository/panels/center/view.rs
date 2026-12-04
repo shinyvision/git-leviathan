@@ -625,20 +625,24 @@ pub fn commit_context_menu(
                 context_menu_item(
                     "Apply stash",
                     Some(Message::repo(RepositoryMessage::Center(
-                        CenterAction::StashApplyRequested { stash_index },
+                        CenterAction::StashApplyRequested {
+                            stash_hash: commit_hash.clone(),
+                        },
                     ))),
                 ),
                 context_menu_item(
                     "Pop stash",
                     Some(Message::repo(RepositoryMessage::Center(
-                        CenterAction::StashPopRequested { stash_index },
+                        CenterAction::StashPopRequested {
+                            stash_hash: commit_hash.clone(),
+                        },
                     ))),
                 ),
                 context_menu_item(
                     "Delete stash",
                     Some(Message::repo(RepositoryMessage::Center(
                         CenterAction::StashDeleteRequested {
-                            stash_index,
+                            stash_hash: commit_hash.clone(),
                             display_name,
                         },
                     ))),

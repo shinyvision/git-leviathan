@@ -97,13 +97,6 @@ fn key(raw: &str) -> dialog::model::DialogKey {
 }
 
 fn dialog_ctx<'a>(operations: &'a mut OperationCoordinator) -> DialogCtx<'a> {
-    dialog_ctx_with_sections(operations, &[])
-}
-
-fn dialog_ctx_with_sections<'a>(
-    operations: &'a mut OperationCoordinator,
-    sidebar_sections: &'a [crate::view_model::SidebarSection],
-) -> DialogCtx<'a> {
     let gateway = GitRepositoryGateway::from_path(".");
     DialogCtx {
         repository: gateway.clone(),
@@ -111,7 +104,7 @@ fn dialog_ctx_with_sections<'a>(
         presenter: Arc::new(DefaultPresenter::new()),
         tab_id: TabId(1),
         active_path: PathBuf::from("."),
-        sidebar_sections,
+        sidebar_sections: &[],
         operations,
     }
 }
@@ -417,7 +410,7 @@ fn force_push_confirm_button_starts_native_force_push() {
 fn migrated_simple_confirmations_open_as_toolbar_dialogs() {
     let dialogs = vec![
         stash_delete::dialog(stash_delete::State {
-            stash_index: 0,
+            stash_hash: "abc123".into(),
             display_name: "WIP".into(),
         }),
         delete_tag::dialog(delete_tag::State {
@@ -453,7 +446,7 @@ fn migrated_simple_confirmations_open_as_toolbar_dialogs() {
 fn migrated_simple_confirmation_escape_routes_to_cancel_button() {
     let dialogs = vec![
         stash_delete::dialog(stash_delete::State {
-            stash_index: 0,
+            stash_hash: "abc123".into(),
             display_name: "WIP".into(),
         }),
         delete_tag::dialog(delete_tag::State {
@@ -504,29 +497,21 @@ fn migrated_simple_confirmation_escape_routes_to_cancel_button() {
 fn stash_delete_confirm_button_starts_native_drop_stash() {
     let mut m = OverlayManager::new();
     m.open_toolbar_dialog(stash_delete::dialog(stash_delete::State {
-        stash_index: 2,
+        stash_hash: "abc123".into(),
         display_name: "WIP".into(),
     }));
     let mut operations = OperationCoordinator::new();
-    // The drop path resolves the stash's stable commit hash from the sections,
-    // so the section must contain a stash at the requested index.
-    let sections = vec![crate::view_model::SidebarSection {
-        kind: crate::view_model::SidebarSectionKind::Stashes,
-        count: 1,
-        branches: Vec::new(),
-        stashes: vec![crate::view_model::SidebarStash {
-            stash_index: 2,
-            hash: "abc123".into(),
-            display_name: "WIP".into(),
-        }],
-    }];
-
+    // The selected stash can move while confirmation is open.
+    assert_eq!(
+        stash_delete::stash_hash(m.toolbar_dialog.as_ref().unwrap()).as_deref(),
+        Some("abc123")
+    );
     let dispatch = m.dispatch(
         OverlayPanelAction::DialogButtonPressed {
             dialog_id: DialogId(stash_delete::DIALOG_ID.into()),
             button_id: DialogButtonId(stash_delete::CONFIRM_BUTTON_ID.into()),
         },
-        dialog_ctx_with_sections(&mut operations, &sections),
+        dialog_ctx(&mut operations),
     );
 
     assert!(matches!(dispatch, DialogDispatch::Task(_)));
@@ -802,7 +787,7 @@ fn is_text_input_active_false_for_confirmation_only_dialogs() {
 
     m = OverlayManager::new();
     m.open_toolbar_dialog(stash_delete::dialog(stash_delete::State {
-        stash_index: 0,
+        stash_hash: "abc123".into(),
         display_name: "WIP".into(),
     }));
     assert!(!m.is_text_input_active());
@@ -1022,7 +1007,7 @@ fn is_animating_true_when_toolbar_slide_offset_positive() {
     assert!(!m.is_animating());
     let mut m = OverlayManager::new();
     m.open_toolbar_dialog(stash_delete::dialog(stash_delete::State {
-        stash_index: 0,
+        stash_hash: "abc123".into(),
         display_name: "WIP".into(),
     }));
     assert!(m.is_animating());
@@ -1032,7 +1017,7 @@ fn is_animating_true_when_toolbar_slide_offset_positive() {
 fn tick_animation_decays_toolbar_slide_offset_toward_zero() {
     let mut m = OverlayManager::new();
     m.open_toolbar_dialog(stash_delete::dialog(stash_delete::State {
-        stash_index: 0,
+        stash_hash: "abc123".into(),
         display_name: "WIP".into(),
     }));
     // toolbar_slide_offset was OVERLAY_ENTER_OFFSET after open.
@@ -1046,7 +1031,7 @@ fn tick_animation_decays_toolbar_slide_offset_toward_zero() {
 fn tick_animation_clamps_to_zero_on_large_delta() {
     let mut m = OverlayManager::new();
     m.open_toolbar_dialog(stash_delete::dialog(stash_delete::State {
-        stash_index: 0,
+        stash_hash: "abc123".into(),
         display_name: "WIP".into(),
     }));
     m.tick_animation(1000.0);

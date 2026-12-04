@@ -982,7 +982,7 @@ fn move_selection(args: &Value) -> Result<CoreCommandAction, String> {
 }
 
 fn stash_pop(args: &Value) -> Result<CoreCommandAction, String> {
-    stash(CenterAction::StashPopRequested {
+    stash(CenterAction::StashPopByIndex {
         stash_index: args
             .get("index")
             .and_then(|v| v.as_i64())

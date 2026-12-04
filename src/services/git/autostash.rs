@@ -84,26 +84,31 @@ pub(super) fn apply_autostash(
 
 pub(super) fn restore_stash(service: &GitService, stash: Option<Oid>, context: &str) {
     let Some(stash) = stash else { return };
-    if !wait_for_clean_workdir(service) {
-        eprintln!("git_leviathan: keeping auto-stash {stash} after {context}: working tree did not settle");
-        return;
-    }
-    let Ok(repo_dir) = command_dir(&service.repo) else {
-        return;
+    let restore = || -> Result<(), GitError> {
+        if !wait_for_clean_workdir(service) {
+            return Err(GitError::Other("the working tree has changes".into()));
+        }
+        let repo_dir = command_dir(&service.repo)?;
+        match apply_autostash(service, &repo_dir, stash)? {
+            stashes::StashApplyStatus::Applied => Ok(()),
+            stashes::StashApplyStatus::Conflicted => {
+                let output = spawn_git_command(
+                    &repo_dir,
+                    &["reset", "--hard", "HEAD"],
+                    "reset after failed stash restore",
+                )?;
+                if !output.status.success() {
+                    return Err(GitError::Other(process_output_detail(&output)));
+                }
+                Err(GitError::Other(
+                    "the local changes conflicted with the checked-out files".into(),
+                ))
+            }
+        }
     };
-    match apply_autostash(service, &repo_dir, stash) {
-        Ok(stashes::StashApplyStatus::Applied) => (),
-        Ok(stashes::StashApplyStatus::Conflicted) => {
-            eprintln!("git_leviathan: keeping conflicted auto-stash {stash} after {context}");
-            let _ = spawn_git_command(
-                &repo_dir,
-                &["reset", "--hard", "HEAD"],
-                "reset after failed stash restore",
-            );
-        }
-        Err(error) => {
-            eprintln!("git_leviathan: keeping auto-stash {stash} after {context}: {error}")
-        }
+    if let Err(error) = restore() {
+        let message = format!("Could not restore local changes after {context}: {error}. Your changes are saved in auto-stash {stash}.");
+        super::notice::GitNotice::StashRetained(message).publish();
     }
 }
 

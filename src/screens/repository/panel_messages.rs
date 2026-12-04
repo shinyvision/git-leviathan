@@ -105,14 +105,16 @@ pub enum CenterAction {
     },
     StashCreateRequested,
     StashApplyRequested {
-        stash_index: usize,
+        stash_hash: String,
     },
-    /// Toolbar uses stash_index 0; commit context menu uses the actual index.
     StashPopRequested {
+        stash_hash: String,
+    },
+    StashPopByIndex {
         stash_index: usize,
     },
     StashDeleteRequested {
-        stash_index: usize,
+        stash_hash: String,
         display_name: String,
     },
     CreateBranchHereRequested {
