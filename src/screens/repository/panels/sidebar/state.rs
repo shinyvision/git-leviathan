@@ -114,7 +114,11 @@ impl SidebarPanel {
 #[derive(Debug, Clone)]
 pub enum SidebarAction {
     SectionToggled(usize),
+    TagPressed {
+        hash: String,
+    },
     BranchPressed {
+        hash: String,
         branch_name: String,
         is_remote: bool,
         /// Exact remote ref for remote branch rows, e.g. "origin/feature".
@@ -143,4 +147,35 @@ pub enum SidebarAction {
     },
     Focused,
     FilterChanged(String),
+}
+
+impl SidebarAction {
+    pub(in crate::screens::repository) fn press_row(
+        branch: &crate::view_model::Branch,
+        section: SidebarSectionKind,
+        remote_name: Option<&str>,
+    ) -> Option<Self> {
+        if let Some(path) = &branch.worktree_path {
+            return Some(Self::WorktreeEntryPressed { path: path.clone() });
+        }
+        let hash = branch.target_hash.clone()?;
+        if section == SidebarSectionKind::Tags {
+            return Some(Self::TagPressed { hash });
+        }
+        let is_remote = section == SidebarSectionKind::Remote;
+        let remote_ref = if is_remote {
+            Some(crate::widgets::branch_label::remote_ref_name(
+                remote_name,
+                &branch.name,
+            )?)
+        } else {
+            None
+        };
+        Some(Self::BranchPressed {
+            hash,
+            branch_name: branch.name.clone(),
+            is_remote,
+            remote_ref,
+        })
+    }
 }

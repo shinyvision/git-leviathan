@@ -3,6 +3,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone)]
 pub struct Branch {
     pub name: String,
+    pub target_hash: Option<String>,
     pub is_current: bool,
     pub children: Vec<Branch>,
     pub worktree_path: Option<PathBuf>,

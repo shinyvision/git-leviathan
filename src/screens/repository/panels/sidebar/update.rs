@@ -22,9 +22,6 @@ pub(in crate::screens::repository) fn try_resolve_pending_focus(
 ) -> Option<Task<Message>> {
     let focus = ctx.data.pending_focus.clone()?;
     let idx = match &focus {
-        PendingFocus::Branch { name, is_remote } => {
-            ctx.data.commit_index_for_branch(name, *is_remote)
-        }
         PendingFocus::Stash { hash } => ctx.data.commit_index_for_hash(hash),
         PendingFocus::Commit { hash } => ctx.data.commit_index_for_hash(hash),
     };
@@ -151,6 +148,18 @@ pub(super) fn update(
         ctx.input.focused_panel = FocusedPanel::Sidebar;
     }
 
+    if !matches!(
+        action,
+        SidebarAction::BranchPressed { .. } | SidebarAction::Focused
+    ) {
+        panel.last_click = None;
+    }
+    if !matches!(
+        action,
+        SidebarAction::WorktreeEntryPressed { .. } | SidebarAction::Focused
+    ) {
+        panel.last_worktree_click = None;
+    }
     match action {
         SidebarAction::SectionToggled(idx) => {
             if let Some((kind, expanded)) =
@@ -170,12 +179,21 @@ pub(super) fn update(
             }
             Task::none()
         }
+        SidebarAction::TagPressed { hash } => {
+            ctx.data.pending_focus = Some(PendingFocus::Commit { hash });
+            try_resolve_pending_focus(ctx, repository_panel).unwrap_or(Task::none())
+        }
         SidebarAction::BranchPressed {
+            hash,
             branch_name,
             is_remote,
             remote_ref,
         } => {
-            if panel.register_branch_click(&branch_name) {
+            let click_key = match &remote_ref {
+                Some(name) => format!("refs/remotes/{name}"),
+                None => format!("refs/heads/{branch_name}"),
+            };
+            if panel.register_branch_click(&click_key) {
                 // Double-click on a branch that's already checked out in some
                 // worktree other than the active one → swap to that worktree
                 // instead of issuing a checkout (which libgit2 would let run
@@ -191,13 +209,10 @@ pub(super) fn update(
                         }
                     }
                 }
-                let checkout_ref = remote_ref.unwrap_or_else(|| branch_name.clone());
+                let checkout_ref = if is_remote { click_key } else { branch_name };
                 checkout_task(ctx, checkout_ref, is_remote)
             } else {
-                ctx.data.pending_focus = Some(PendingFocus::Branch {
-                    name: branch_name,
-                    is_remote,
-                });
+                ctx.data.pending_focus = Some(PendingFocus::Commit { hash });
                 try_resolve_pending_focus(ctx, repository_panel).unwrap_or(Task::none())
             }
         }
@@ -263,7 +278,7 @@ pub(super) fn update(
                 super::super::super::commands::focus_swap_to_worktree(ctx, path)
             } else {
                 // Single-click → pending-focus to the worktree's branch head commit.
-                let branch_name = ctx
+                let target = ctx
                     .data
                     .snapshot
                     .sidebar_sections()
@@ -273,14 +288,10 @@ pub(super) fn update(
                         s.branches
                             .iter()
                             .find(|b| b.worktree_path.as_deref() == Some(&path))
-                            .map(|b| b.name.clone())
-                    })
-                    .unwrap_or_default();
-                if !branch_name.is_empty() {
-                    ctx.data.pending_focus = Some(PendingFocus::Branch {
-                        name: branch_name,
-                        is_remote: false,
+                            .and_then(|b| b.target_hash.clone())
                     });
+                if let Some(hash) = target {
+                    ctx.data.pending_focus = Some(PendingFocus::Commit { hash });
                     try_resolve_pending_focus(ctx, repository_panel).unwrap_or(Task::none())
                 } else {
                     eprintln!(
@@ -322,6 +333,7 @@ fn action_focuses_sidebar(action: &SidebarAction) -> bool {
     matches!(
         action,
         SidebarAction::SectionToggled(_)
+            | SidebarAction::TagPressed { .. }
             | SidebarAction::BranchPressed { .. }
             | SidebarAction::BranchRightClicked { .. }
             | SidebarAction::StashPressed { .. }

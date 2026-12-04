@@ -70,9 +70,6 @@ pub(in crate::screens::repository) fn try_resolve_pending_focus(
 ) -> Option<Task<Message>> {
     let focus = screen.data.pending_focus.clone()?;
     let idx = match &focus {
-        PendingFocus::Branch { name, is_remote } => {
-            screen.data.commit_index_for_branch(name, *is_remote)
-        }
         PendingFocus::Stash { hash } => screen.data.commit_index_for_hash(hash),
         PendingFocus::Commit { hash } => screen.data.commit_index_for_hash(hash),
     };

@@ -538,16 +538,29 @@ fn branch_tree_item<'a>(
     let is_remote = matches!(section_kind, SidebarSectionKind::Remote);
     let is_tag = matches!(section_kind, SidebarSectionKind::Tags);
     let is_remote_name_node = is_remote && depth == 0;
-    let branch_name = branch.name.clone();
     let remote_ref = if is_remote && depth > 0 {
         remote_ref_name(remote_name, &branch.name)
     } else {
         None
     };
 
-    let row_with_hover: Element<Message> = if is_remote_name_node {
-        row_with_border
-    } else {
+    if is_remote_name_node {
+        let mut items = vec![row_with_border];
+        for child in &branch.children {
+            if needle.is_empty() || matches_filter(needle, &child.name) {
+                items.push(branch_tree_item(
+                    child,
+                    depth + 1,
+                    section_kind,
+                    Some(&branch.name),
+                    needle,
+                ));
+            }
+        }
+        return column(items).spacing(0).into();
+    }
+
+    let row_with_hover: Element<Message> =
         Hoverable::new(row_with_border, move |_: &Theme, status: HoverStatus| {
             container::Style {
                 background: if status.is_hovered() {
@@ -558,8 +571,7 @@ fn branch_tree_item<'a>(
                 ..Default::default()
             }
         })
-        .into()
-    };
+        .into();
 
     // For a remote-section node at depth>=1, its parent's name IS the remote
     // name (e.g. "origin"). Depth-0 under Remote is the remote itself.
@@ -572,18 +584,9 @@ fn branch_tree_item<'a>(
     let is_worktree_entry =
         matches!(section_kind, SidebarSectionKind::Worktrees) && branch.worktree_path.is_some();
 
-    let press_msg = if is_worktree_entry {
-        sidebar_msg(SidebarAction::WorktreeEntryPressed {
-            path: branch.worktree_path.clone().expect("worktree_path present"),
-        })
-    } else {
-        sidebar_msg(SidebarAction::BranchPressed {
-            branch_name,
-            is_remote,
-            remote_ref: remote_ref.clone(),
-        })
+    let Some(press) = SidebarAction::press_row(branch, section_kind, remote_name) else {
+        return row_with_hover;
     };
-
     let right_msg = if is_worktree_entry {
         sidebar_msg(SidebarAction::WorktreeEntryRightClicked {
             path: branch.worktree_path.clone().expect("worktree_path present"),
@@ -600,31 +603,8 @@ fn branch_tree_item<'a>(
     };
 
     let row_with_menu = MouseArea::new(row_with_hover)
-        .on_press(press_msg)
+        .on_press(sidebar_msg(press))
         .on_right_press(right_msg);
 
-    let mut items: Vec<Element<Message>> = vec![row_with_menu.into()];
-
-    let show_children = is_remote && depth == 0;
-    if show_children {
-        let child_remote_name = if is_remote && depth == 0 {
-            Some(branch.name.as_str())
-        } else {
-            remote_name
-        };
-        for child in &branch.children {
-            if !needle.is_empty() && !matches_filter(needle, &child.name) {
-                continue;
-            }
-            items.push(branch_tree_item(
-                child,
-                depth + 1,
-                section_kind,
-                child_remote_name,
-                needle,
-            ));
-        }
-    }
-
-    column(items).spacing(0).into()
+    row_with_menu.into()
 }

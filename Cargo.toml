@@ -90,6 +90,9 @@ vt100 = "0.15"
 lru = { version = "0.16", default-features = false }
 unicode-width = "0.2"
 
+[dev-dependencies]
+iced_runtime = "0.14"
+
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }
 

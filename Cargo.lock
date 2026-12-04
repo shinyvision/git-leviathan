@@ -1812,6 +1812,7 @@ dependencies = [
  "git2",
  "git_leviathan_plugin_api",
  "iced",
+ "iced_runtime",
  "image",
  "kamadak-exif",
  "libloading",

@@ -1032,6 +1032,76 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn sidebar_clicks_follow_the_selected_ref_when_names_overlap() {
+        use iced::futures::StreamExt;
+        use panels::sidebar::SidebarAction;
+        let (temp, mut screen) = test_screen();
+        let repo = git2::Repository::open(&temp.path).unwrap();
+        let old = repo.head().unwrap().target().unwrap();
+        let (origin, _) = test_support::init_bare_test_repo("sidebar_origin");
+        let (fork, _) = test_support::init_bare_test_repo("sidebar_fork");
+        test_support::add_remote(&repo, "origin", origin.path_str());
+        test_support::add_remote(&repo, "fork", fork.path_str());
+        for (remote, dest) in [("fork", "shared"), ("origin", "topic")] {
+            test_support::push_refspec(&repo, remote, &format!("HEAD:refs/heads/{dest}"));
+        }
+        repo.reference("refs/tags/release", old, true, "tag")
+            .unwrap();
+        test_support::write_file(&temp.path, "tracked.txt", "second");
+        let new = test_support::commit_all(&repo, "second");
+        repo.reference("refs/heads/release", new, true, "branch")
+            .unwrap();
+        for dest in ["origin/topic", "shared"] {
+            test_support::push_refspec(&repo, "origin", &format!("HEAD:refs/heads/{dest}"));
+        }
+        for remote in ["origin", "fork"] {
+            test_support::fetch_remote(&repo, remote);
+        }
+        let loaded = projection::project_loaded(screen.fleet.active().load_repo(100).unwrap());
+        let _ = screen.update(RepositoryMessage::RepoLoaded(Ok(loaded)));
+        let actions = |section, remote: Option<&str>, name: &str| {
+            let entries = &screen
+                .data
+                .snapshot
+                .sidebar_sections()
+                .iter()
+                .find(|s| s.kind == section)
+                .unwrap()
+                .branches;
+            let entries = match remote {
+                Some(r) => &entries.iter().find(|b| b.name == r).unwrap().children,
+                None => entries,
+            };
+            let row = entries.iter().find(|b| b.name == name).unwrap();
+            SidebarAction::press_row(row, section, remote).unwrap()
+        };
+        let first = actions(SidebarSectionKind::Remote, Some("origin"), "shared");
+        let second = actions(SidebarSectionKind::Remote, Some("fork"), "shared");
+        let tag = actions(SidebarSectionKind::Tags, None, "release");
+        let prefixed = actions(SidebarSectionKind::Remote, Some("origin"), "origin/topic");
+        for (action, selected) in [(first, new), (second, old), (tag.clone(), old), (tag, old)] {
+            let task = screen.update(RepositoryMessage::Sidebar(action));
+            if let Some(stream) = iced_runtime::task::into_stream(task) {
+                let _: Vec<_> = stream.collect().await;
+            }
+            assert_eq!(
+                screen.data.snapshot.commits()[screen.data.selection.anchor()].hash,
+                selected.to_string()
+            );
+            assert_eq!(repo.head().unwrap().target(), Some(new));
+            assert_ne!(repo.head().unwrap().shorthand(), Some("release"));
+        }
+        let _ = screen.update(RepositoryMessage::Sidebar(prefixed.clone()));
+        let task = screen.update(RepositoryMessage::Sidebar(prefixed));
+        let _: Vec<_> = iced_runtime::task::into_stream(task)
+            .unwrap()
+            .collect()
+            .await;
+        assert_eq!(repo.head().unwrap().shorthand(), Some("origin/topic"));
+        assert_eq!(repo.head().unwrap().target(), Some(new));
+    }
+
     #[test]
     fn stale_pagination_preserves_the_current_graph_and_current_errors_allow_retry() {
         let (_temp, mut screen) = test_screen();

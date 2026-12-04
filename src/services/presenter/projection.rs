@@ -793,6 +793,7 @@ pub fn build_sidebar_sections(
         match repo_ref.kind {
             RepoRefKind::LocalBranch => local_branches.push(Branch {
                 name: repo_ref.name.clone(),
+                target_hash: Some(repo_ref.target_hash.clone()),
                 is_current: repo_ref.is_current,
                 children: vec![],
                 worktree_path: None,
@@ -816,6 +817,7 @@ pub fn build_sidebar_sections(
                     && current_hash.as_ref() == Some(&repo_ref.target_hash);
                 remotes_map.entry(remote_name).or_default().push(Branch {
                     name: branch_name,
+                    target_hash: Some(repo_ref.target_hash.clone()),
                     is_current,
                     children: vec![],
                     worktree_path: None,
@@ -823,6 +825,7 @@ pub fn build_sidebar_sections(
             }
             RepoRefKind::Tag => tags.push(Branch {
                 name: repo_ref.name.clone(),
+                target_hash: Some(repo_ref.target_hash.clone()),
                 is_current: false,
                 children: vec![],
                 worktree_path: None,
@@ -838,6 +841,7 @@ pub fn build_sidebar_sections(
             children.sort_by(|left, right| left.name.cmp(&right.name));
             Branch {
                 name: remote_name,
+                target_hash: None,
                 is_current: false,
                 children,
                 worktree_path: None,
@@ -862,6 +866,7 @@ pub fn build_sidebar_sections(
         .filter(|w| !w.is_primary)
         .map(|w| Branch {
             name: w.branch_name.clone(),
+            target_hash: (!w.head_hash.is_empty()).then(|| w.head_hash.clone()),
             is_current: false,
             children: Vec::new(),
             worktree_path: Some(w.path.clone()),

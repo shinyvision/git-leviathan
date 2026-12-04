@@ -288,15 +288,6 @@ impl RepositoryData {
         CommitIndex::index_for_hash(self.snapshot.commits(), hash)
     }
 
-    /// Branch name → idx lookup. Thin coordinator over `snapshot + index`.
-    pub(in crate::screens::repository) fn commit_index_for_branch(
-        &self,
-        branch_name: &str,
-        is_remote: bool,
-    ) -> Option<usize> {
-        CommitIndex::index_for_branch(self.snapshot.commit_presentations(), branch_name, is_remote)
-    }
-
     /// Thin coordinator over `snapshot + cache`.
     pub(in crate::screens::repository) fn commit_needs_diff(&self, idx: usize) -> bool {
         self.cache.commit_needs_diff(idx, self.snapshot.commits())

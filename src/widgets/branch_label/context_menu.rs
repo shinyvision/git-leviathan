@@ -7,7 +7,7 @@ use crate::screens::repository::{
 };
 use crate::widgets::context_menu::{context_menu_item, ContextMenu, ContextMenuItem};
 
-use super::{remote_branch_short_name, remote_ref_name};
+use super::remote_ref_name;
 
 pub fn branch_context_menu(
     state: &ContextMenuState,
@@ -20,11 +20,9 @@ pub fn branch_context_menu(
     let remote_name = state.remote_name.clone();
     let remote_branch_name = state
         .remote_branch_name
-        .as_deref()
-        .map(|name| remote_branch_short_name(remote_name.as_deref(), name).into_owned())
-        .unwrap_or_else(|| {
-            remote_branch_short_name(remote_name.as_deref(), branch_name.as_str()).into_owned()
-        });
+        .as_ref()
+        .unwrap_or(branch_name)
+        .clone();
 
     let remote_display = |name: &str| match remote_ref_name(remote_name.as_deref(), name) {
         Some(remote_ref) => remote_ref,
