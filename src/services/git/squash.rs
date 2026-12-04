@@ -6,6 +6,7 @@ use crate::services::GitError;
 pub(super) fn squash_commits(
     service: &mut GitService,
     hashes: Vec<String>,
+    source: &super::RewriteSource,
 ) -> Result<(), GitError> {
     if hashes.len() < 2 {
         return Err(GitError::Other("need at least 2 commits to squash".into()));
@@ -15,7 +16,7 @@ pub(super) fn squash_commits(
         .iter()
         .map(|h| git2::Oid::from_str(h).map_err(|e| wrap_git2_error("parse commit id", e)))
         .collect::<Result<Vec<_>, _>>()?;
-    let rewrite = BranchRewrite::start(repo, ids[0])?;
+    let rewrite = BranchRewrite::start(repo, ids[0], source)?;
     let commits = ids
         .iter()
         .map(|id| rewrite.commit(*id))
@@ -44,14 +45,18 @@ pub(super) fn squash_commits(
     let tree = newest
         .tree()
         .map_err(|e| wrap_git2_error("read squash tree", e))?;
-    let signature = repo
+    // As in an interactive squash, the oldest selected commit supplies the
+    // author and author date, while the person squashing is the committer.
+    let oldest = commits.last().expect("at least two selected commits");
+    let author = super::rewrite::utf8_identity(oldest, oldest.author())?;
+    let committer = repo
         .signature()
-        .map_err(|e| wrap_git2_error("read git author identity", e))?;
+        .map_err(|e| wrap_git2_error("read git committer identity", e))?;
     let squashed = repo
         .commit(
             None,
-            &signature,
-            &signature,
+            &author,
+            &committer,
             &format_squash_message(&commits),
             &tree,
             &parents.iter().collect::<Vec<_>>(),
@@ -86,6 +91,39 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn squash_preserves_the_oldest_authors_identity_and_date() {
+        let (temp, repo) = init_test_repo("squash_author");
+        configure_test_signature(&repo);
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        let mut bytes =
+            format!("tree {}\nparent {}\nauthor ", head.tree_id(), head.id()).into_bytes();
+        bytes.extend_from_slice(b"Fr\xe9d\xe9ric <first@example.invalid> 1700000000 +0230\ncommitter Editor <editor@example.invalid> 1700000123 +0000\nencoding ISO-8859-1\n\nFirst\n");
+        let first = repo
+            .odb()
+            .unwrap()
+            .write(git2::ObjectType::Commit, &bytes)
+            .unwrap();
+        repo.head()
+            .unwrap()
+            .set_target(first, "oldest author")
+            .unwrap();
+        let second = commit_all(&repo, "Second");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        service
+            .squash_commits(
+                vec![second.to_string(), first.to_string()],
+                &service.rewrite_source(),
+            )
+            .unwrap();
+        let result = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(result.author().name(), Some("Frédéric"));
+        assert_eq!(result.author().email(), Some("first@example.invalid"));
+        assert_eq!(result.author().when().seconds(), 1700000000);
+        assert_eq!(result.author().when().offset_minutes(), 150);
+        assert_eq!(result.committer().name(), repo.signature().unwrap().name());
+    }
+
+    #[test]
     fn squash_with_deleted_file_removes_it_from_workdir() {
         // Regression: squashing a range whose commits delete a file used to
         // leave that file on disk as untracked, re-adding it into WIP.
@@ -102,7 +140,10 @@ mod tests {
 
         let mut service = GitService::open(temp.path_str()).expect("open service");
         service
-            .squash_commits(vec![b.to_string(), a.to_string()])
+            .squash_commits(
+                vec![b.to_string(), a.to_string()],
+                &service.rewrite_source(),
+            )
             .expect("squash should succeed");
 
         assert!(

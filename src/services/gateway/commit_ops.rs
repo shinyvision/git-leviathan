@@ -10,7 +10,11 @@ pub trait CommitOps: RepoRead {
         mode: ResetMode,
         expected: Option<&crate::services::ResetSource>,
     ) -> Result<RepoSnapshot, GitError>;
-    fn squash_commits(&self, hashes: Vec<String>) -> Result<RepoSnapshot, GitError>;
+    fn squash_commits(
+        &self,
+        hashes: Vec<String>,
+        source: &crate::services::RewriteSource,
+    ) -> Result<RepoSnapshot, GitError>;
     fn cherry_pick_commit(
         &self,
         commit_hash: String,
@@ -21,5 +25,10 @@ pub trait CommitOps: RepoRead {
         commit_hash: String,
         immediate_commit: bool,
     ) -> Result<RevertOutcome, GitError>;
-    fn reword_commit(&self, hash: String, new_message: String) -> Result<RepoSnapshot, GitError>;
+    fn reword_commit(
+        &self,
+        hash: String,
+        new_message: String,
+        source: &crate::services::RewriteSource,
+    ) -> Result<RepoSnapshot, GitError>;
 }

@@ -245,12 +245,8 @@ fn detail_panel_content(screen: DetailViewModel<'_>) -> Element<'_, Message> {
     .spacing(2)
     .padding(Padding::from([6, 10]));
 
-    let commit_msg: Element<Message> = reword_view::reword_message_view(
-        commit,
-        screen.reword.clone(),
-        screen.reword_allowed,
-        screen.reword_descendant_count,
-    );
+    let commit_msg: Element<Message> =
+        reword_view::reword_message_view(commit, screen.reword.clone(), screen.reword_allowed);
 
     let author_row = row![
         container(

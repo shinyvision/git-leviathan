@@ -7,34 +7,16 @@ pub(super) fn reword_commit(
     service: &mut GitService,
     hash: &str,
     message: &str,
+    source: &super::RewriteSource,
 ) -> Result<(), GitError> {
     let oid = git2::Oid::from_str(hash).map_err(|e| wrap_git2_error("parse commit id", e))?;
     let repo = &service.repo;
-    let rewrite = BranchRewrite::start(repo, oid)?;
+    let rewrite = BranchRewrite::start(repo, oid, source)?;
     let commit = rewrite.commit(oid)?;
-    // The replacement message is UTF-8. Git applies its encoding header to
-    // identity fields too, so transcode identities originally stored with it.
-    let encoding = commit
-        .message_encoding()
-        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
-        .unwrap_or(encoding_rs::UTF_8);
-    let utf8_identity = |sig: git2::Signature<'_>| {
-        let decode = |bytes| {
-            encoding
-                .decode_without_bom_handling_and_without_replacement(bytes)
-                .ok_or_else(|| {
-                    GitError::Other("cannot losslessly decode the original commit identity".into())
-                })
-        };
-        let name = decode(sig.name_bytes())?;
-        let email = decode(sig.email_bytes())?;
-        git2::Signature::new(&name, &email, &sig.when())
-            .map_err(|e| wrap_git2_error("encode rewritten commit identity", e))
-    };
-    let author = utf8_identity(commit.author())?;
+    let author = super::rewrite::utf8_identity(&commit, commit.author())?;
     let committer = match repo.signature() {
         Ok(sig) => sig,
-        Err(_) => utf8_identity(commit.committer())?,
+        Err(_) => super::rewrite::utf8_identity(&commit, commit.committer())?,
     };
     let replacement = commit
         .amend(
@@ -121,7 +103,9 @@ mod tests {
         let row = service.load_repo(10).commits.remove(0);
         assert_eq!(row.author_name, "Frédéric");
         assert_eq!(row.message, "Réparation");
-        service.reword_commit(&oid.to_string(), "更新").unwrap();
+        service
+            .reword_commit(&oid.to_string(), "更新", &service.rewrite_source())
+            .unwrap();
         let commit = repo.head().unwrap().peel_to_commit().unwrap();
         assert_eq!(commit.author().name(), Some("Frédéric"));
         assert_eq!(commit.author().when().offset_minutes(), 150);
@@ -135,12 +119,16 @@ mod tests {
         let tip = commit_all(&repo, "shallow tip");
         std::fs::write(repo.path().join("shallow"), format!("{tip}\n")).unwrap();
         let mut service = GitService::open(temp.path_str()).unwrap();
-        let error = service.reword_commit(&tip.to_string(), "new").unwrap_err();
+        let error = service
+            .reword_commit(&tip.to_string(), "new", &service.rewrite_source())
+            .unwrap_err();
         assert!(error.to_string().contains("missing parents"));
         assert_eq!(repo.head().unwrap().target(), Some(tip));
         std::fs::remove_file(repo.path().join("shallow")).unwrap();
         let mut service = GitService::open(temp.path_str()).unwrap();
-        service.reword_commit(&tip.to_string(), "new").unwrap();
+        service
+            .reword_commit(&tip.to_string(), "new", &service.rewrite_source())
+            .unwrap();
         assert_eq!(
             repo.head()
                 .unwrap()
@@ -198,7 +186,9 @@ mod tests {
             std::fs::read(temp.path.join("replacement.txt")).unwrap(),
             b"replacement version\n"
         );
-        service.reword_commit(&row.hash, "changed subject").unwrap();
+        service
+            .reword_commit(&row.hash, "changed subject", &service.rewrite_source())
+            .unwrap();
         assert_eq!(
             repo.head().unwrap().peel_to_commit().unwrap().tree_id(),
             tree.id()

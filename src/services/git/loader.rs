@@ -353,7 +353,9 @@ mod tests {
         test_support::write_file(&temp.path, "tracked.txt", "saved draft");
         service.create_stash(Some("saved draft")).unwrap();
         let stash = repo.refname_to_id("refs/stash").unwrap().to_string();
-        service.reword_commit(&base, "new root message").unwrap();
+        service
+            .reword_commit(&base, "new root message", &service.rewrite_source())
+            .unwrap();
         assert!(service.load_repo(1).has_more_commits);
         let loaded = crate::services::presenter::projection::project_loaded(service.load_repo(10));
         assert!(!loaded.has_more_commits);

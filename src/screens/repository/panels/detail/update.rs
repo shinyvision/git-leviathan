@@ -629,7 +629,32 @@ pub(in crate::screens::repository) fn update(
             hash,
             original_message,
         } => {
-            panel.start_reword(hash, original_message);
+            let source = ctx.rewrite_source();
+            panel.start_reword(hash.clone(), original_message, source.clone());
+            let tab_id = ctx.tab_id;
+            Task::perform(
+                git_read_work(move || {
+                    let count = source.descendant_count(&hash);
+                    Ok(DetailAction::RewordPreviewLoaded {
+                        source,
+                        hash,
+                        count,
+                    })
+                }),
+                move |result| {
+                    Message::tab(
+                        tab_id,
+                        RepositoryMessage::Detail(result.unwrap_or(DetailAction::None)),
+                    )
+                },
+            )
+        }
+        DetailAction::RewordPreviewLoaded {
+            source,
+            hash,
+            count,
+        } => {
+            panel.set_reword_preview(&source, &hash, count);
             Task::none()
         }
         DetailAction::RewordCanceled => {
@@ -641,7 +666,7 @@ pub(in crate::screens::repository) fn update(
             Task::none()
         }
         DetailAction::RewordConfirmed => {
-            let Some((hash, message)) = panel.reword_active() else {
+            let Some((hash, message, source)) = panel.reword_active() else {
                 return Task::none();
             };
             if message.is_empty() {
@@ -651,12 +676,13 @@ pub(in crate::screens::repository) fn update(
                 return Task::none();
             };
             let hash = hash.to_string();
+            let source = source.clone();
             let repo = ctx.repository.clone();
             let presenter = ctx.presenter.clone();
             let tab_id = ctx.tab_id;
             Task::perform(
                 git_write_work(move || {
-                    repo.reword_commit(hash, message)
+                    repo.reword_commit(hash, message, &source)
                         .map(|s| presenter.project_loaded(s))
                 }),
                 move |result| {

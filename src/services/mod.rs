@@ -25,7 +25,7 @@ pub use git::{
     BranchMergeOutcome, CherryPickOutcome, CommitDiffResult, ConflictBlock,
     ConflictResolutionResult, DiscardSource, GitService, MediaDiffRequest, MergedCommitDiffResult,
     ModifyDeleteConflict, ModifyDeleteConflictChoice, PushOutcome, RemoteCheckoutOutcome,
-    ResetMode, ResetSource, RevertOutcome, StashApplyOutcome, COMMIT_LOAD_LIMIT,
+    ResetMode, ResetSource, RevertOutcome, RewriteSource, StashApplyOutcome, COMMIT_LOAD_LIMIT,
 };
 pub use git::{take_git_notice_receiver, GitNotice, HookReport};
 pub use git_detect::{detect as detect_git, resolve_primary_and_active, GitStatus};

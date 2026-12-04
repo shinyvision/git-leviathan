@@ -51,6 +51,7 @@ pub use media_diff::MediaDiffRequest;
 pub use notice::{take_git_notice_receiver, GitNotice};
 pub use process::{kill_running_fetch_processes, kill_running_git_processes};
 pub use push::{PushOutcome, PushTarget};
+pub use rewrite::RewriteSource;
 pub use sequencer::SequencerAction;
 pub use tags::RemoteTags;
 pub use working_tree::DiscardSource;
@@ -540,8 +541,12 @@ impl GitService {
         checkout::current_branch_name(self)
     }
 
-    pub fn squash_commits(&mut self, hashes: Vec<String>) -> Result<(), GitError> {
-        squash::squash_commits(self, hashes)
+    pub fn squash_commits(
+        &mut self,
+        hashes: Vec<String>,
+        source: &RewriteSource,
+    ) -> Result<(), GitError> {
+        squash::squash_commits(self, hashes, source)
     }
 
     pub fn cherry_pick_commit(
@@ -574,8 +579,13 @@ impl GitService {
         })
     }
 
-    pub fn reword_commit(&mut self, hash: &str, new_message: &str) -> Result<(), GitError> {
-        reword::reword_commit(self, hash, new_message)
+    pub fn reword_commit(
+        &mut self,
+        hash: &str,
+        new_message: &str,
+        source: &RewriteSource,
+    ) -> Result<(), GitError> {
+        reword::reword_commit(self, hash, new_message, source)
     }
 
     pub fn create_tag(&mut self, tag_name: &str, target_hash: &str) -> Result<(), GitError> {
@@ -606,6 +616,20 @@ impl GitService {
             .ok()
             .map(|r| r.iter().flatten().map(|s| s.to_string()).collect())
             .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn rewrite_source(&self) -> RewriteSource {
+        RewriteSource {
+            worktree: self
+                .repo
+                .workdir()
+                .unwrap_or_else(|| self.repo.path())
+                .canonicalize()
+                .unwrap(),
+            branch: self.current_branch_name().unwrap_or_default(),
+            head: self.head_hash(),
+        }
     }
 
     #[cfg(test)]

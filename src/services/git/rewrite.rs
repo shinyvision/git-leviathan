@@ -9,6 +9,62 @@ use super::helpers::wrap_git2_error;
 use super::hooks::{self, PostHook, RewriteCommand};
 use crate::services::GitError;
 
+/// A rewritten UTF-8 commit needs its original identity in UTF-8 as well.
+pub(super) fn utf8_identity(
+    commit: &git2::Commit<'_>,
+    sig: git2::Signature<'_>,
+) -> Result<git2::Signature<'static>, GitError> {
+    let encoding = commit
+        .message_encoding()
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    let decode = |bytes| {
+        encoding
+            .decode_without_bom_handling_and_without_replacement(bytes)
+            .ok_or_else(|| {
+                GitError::Other("cannot losslessly decode the original commit identity".into())
+            })
+    };
+    let name = decode(sig.name_bytes())?;
+    let email = decode(sig.email_bytes())?;
+    git2::Signature::new(&name, &email, &sig.when())
+        .map_err(|e| wrap_git2_error("encode rewritten commit identity", e))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RewriteSource {
+    pub worktree: std::path::PathBuf,
+    pub branch: String,
+    pub head: Option<String>,
+}
+
+impl RewriteSource {
+    /// Count every descendant that the rewrite will visit, including merged
+    /// branches beyond the loaded graph page. Both ends are immutable IDs.
+    pub fn descendant_count(&self, selected: &str) -> Option<usize> {
+        let start = Oid::from_str(selected).ok()?;
+        let tip = Oid::from_str(self.head.as_deref()?).ok()?;
+        if start == tip {
+            return Some(0);
+        }
+        let range = format!("{start}..{tip}");
+        let result = super::process::spawn_git_command(
+            self.worktree.to_str()?,
+            &["rev-list", "--count", "--ancestry-path", &range, "--"],
+            "count descendants for reword",
+        )
+        .ok()?;
+        if !result.status.success() {
+            return None;
+        }
+        std::str::from_utf8(&result.stdout)
+            .ok()?
+            .trim_ascii()
+            .parse()
+            .ok()
+    }
+}
+
 pub(super) struct BranchRewrite<'a> {
     repo: &'a Repository,
     branch: String,
@@ -17,7 +73,11 @@ pub(super) struct BranchRewrite<'a> {
 }
 
 impl<'a> BranchRewrite<'a> {
-    pub fn start(repo: &'a Repository, selected: Oid) -> Result<Self, GitError> {
+    pub fn start(
+        repo: &'a Repository,
+        selected: Oid,
+        expected: &RewriteSource,
+    ) -> Result<Self, GitError> {
         if super::sequencer::operation_in_progress(repo) {
             return Err(GitError::Other(
                 "finish the current Git operation before rewriting history".into(),
@@ -30,6 +90,24 @@ impl<'a> BranchRewrite<'a> {
         let tip = head
             .peel_to_commit()
             .map_err(|e| wrap_git2_error("read branch tip", e))?;
+        let worktree = repo
+            .workdir()
+            .unwrap_or_else(|| repo.path())
+            .canonicalize()
+            .map_err(|e| GitError::Other(format!("locate history rewrite worktree: {e}")))?;
+        if worktree != expected.worktree
+            || branch.strip_prefix("refs/heads/") != Some(expected.branch.as_str())
+            || Some(tip.id())
+                != expected
+                    .head
+                    .as_deref()
+                    .and_then(|id| Oid::from_str(id).ok())
+        {
+            return Err(GitError::Other(format!(
+                "History rewrite cancelled. Return to the reviewed branch '{}' and commit, or select the change again.",
+                expected.branch
+            )));
+        }
         let replacements = super::helpers::HistoryReplacements::load(repo)?;
         let mut ancestor = tip.id();
         while ancestor != selected {
@@ -339,6 +417,45 @@ mod tests {
     };
 
     #[test]
+    fn history_edits_require_the_reviewed_branch_worktree_and_tip() {
+        let (temp, repo) = init_test_repo("rewrite_reviewed_checkout");
+        configure_test_signature(&repo);
+        let root = repo.head().unwrap().target().unwrap().to_string();
+        let tip = commit_all(&repo, "shared tip").to_string();
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let shown = service.rewrite_source();
+        let selection = vec![tip.clone(), root.clone()];
+        create_branch(&repo, "other");
+        checkout_branch_for_setup(&repo, "other");
+        assert!(service.reword_commit(&tip, "draft", &shown).is_err());
+        assert!(service.squash_commits(selection.clone(), &shown).is_err());
+        assert_eq!(repo.head().unwrap().target().unwrap().to_string(), tip);
+        checkout_branch_for_setup(&repo, &shown.branch);
+        let elsewhere = super::RewriteSource {
+            worktree: temp.path.join("other-worktree"),
+            ..shown.clone()
+        };
+        assert!(service.reword_commit(&tip, "draft", &elsewhere).is_err());
+        let advanced = commit_all(&repo, "new tip");
+        assert!(service.reword_commit(&tip, "draft", &shown).is_err());
+        assert!(service.squash_commits(selection, &shown).is_err());
+        assert_eq!(repo.head().unwrap().target(), Some(advanced));
+        service
+            .reword_commit(&tip, "draft", &service.rewrite_source())
+            .unwrap();
+        assert_eq!(
+            repo.head()
+                .unwrap()
+                .peel_to_commit()
+                .unwrap()
+                .parent(0)
+                .unwrap()
+                .message(),
+            Some("draft")
+        );
+    }
+
+    #[test]
     fn reword_preserves_multiline_extra_headers_and_removes_the_old_commit_signature() {
         let (temp, repo) = init_test_repo("rewrite_metadata");
         configure_test_signature(&repo);
@@ -360,7 +477,11 @@ mod tests {
             .unwrap();
         let mut service = GitService::open(temp.path_str()).unwrap();
         service
-            .reword_commit(&signed.to_string(), "new message")
+            .reword_commit(
+                &signed.to_string(),
+                "new message",
+                &service.rewrite_source(),
+            )
             .unwrap();
         let new = repo.head().unwrap().peel_to_commit().unwrap();
         let header = new.raw_header().unwrap();
@@ -390,7 +511,11 @@ mod tests {
                 .unwrap();
         }
         service
-            .reword_commit(&commits[1].to_string(), "updated")
+            .reword_commit(
+                &commits[1].to_string(),
+                "updated",
+                &service.rewrite_source(),
+            )
             .unwrap();
         let tip = repo.head().unwrap().peel_to_commit().unwrap();
         let new_parent = tip.parent_id(0).unwrap();
@@ -405,7 +530,10 @@ mod tests {
             Some("note 1")
         );
         service
-            .squash_commits(vec![tip.id().to_string(), new_parent.to_string()])
+            .squash_commits(
+                vec![tip.id().to_string(), new_parent.to_string()],
+                &service.rewrite_source(),
+            )
             .unwrap();
         let combined = repo
             .find_note(Some(note_ref), repo.head().unwrap().target().unwrap())
@@ -432,7 +560,7 @@ mod tests {
             .unwrap();
         let mut service = GitService::open(temp.path_str()).unwrap();
         let error = service
-            .reword_commit(&root.to_string(), "updated")
+            .reword_commit(&root.to_string(), "updated", &service.rewrite_source())
             .unwrap_err();
         assert!(error.to_string().contains("sign rewritten commit"));
         assert_eq!(repo.head().unwrap().target(), Some(later));
@@ -476,7 +604,7 @@ mod tests {
         write_file(&temp.path, "main", "unstaged text");
 
         service
-            .reword_commit(&base.id().to_string(), "updated")
+            .reword_commit(&base.id().to_string(), "updated", &service.rewrite_source())
             .unwrap();
         let head = repo.head().unwrap();
         assert_eq!(head.shorthand(), Some(branch.as_str()));
@@ -522,10 +650,14 @@ mod tests {
         let range = vec![second.to_string(), first.to_string()];
         checkout_branch_for_setup(&repo, &branch);
         let before = repo.head().unwrap().target();
-        assert!(service.squash_commits(range.clone()).is_err());
+        assert!(service
+            .squash_commits(range.clone(), &service.rewrite_source())
+            .is_err());
         assert_eq!(repo.head().unwrap().target(), before);
         checkout_branch_for_setup(&repo, "topic");
-        service.squash_commits(range).unwrap();
+        service
+            .squash_commits(range, &service.rewrite_source())
+            .unwrap();
         let tip = repo.head().unwrap().peel_to_commit().unwrap();
         assert_eq!(tip.tree_id(), repo.find_commit(later).unwrap().tree_id());
         assert_eq!(tip.message(), Some("later"));
@@ -561,8 +693,18 @@ mod tests {
         );
         let mut service = GitService::open(temp.path_str()).unwrap();
         let before = repo.head().unwrap().target();
+        let shown = service.rewrite_source();
+        assert_eq!(shown.descendant_count(&a.to_string()), Some(3));
+        assert_eq!(shown.descendant_count(&b.to_string()), Some(1));
+        assert_eq!(
+            shown.descendant_count(shown.head.as_ref().unwrap()),
+            Some(0)
+        );
         let err = service
-            .squash_commits(vec![b.to_string(), a.to_string()])
+            .squash_commits(
+                vec![b.to_string(), a.to_string()],
+                &service.rewrite_source(),
+            )
             .unwrap_err();
         assert!(err.to_string().contains("fork point"));
         assert_eq!(repo.head().unwrap().target(), before);

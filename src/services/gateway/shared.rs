@@ -543,9 +543,13 @@ impl CommitOps for GitRepositoryGateway {
         })
     }
 
-    fn squash_commits(&self, hashes: Vec<String>) -> Result<RepoSnapshot, GitError> {
+    fn squash_commits(
+        &self,
+        hashes: Vec<String>,
+        source: &crate::services::RewriteSource,
+    ) -> Result<RepoSnapshot, GitError> {
         self.with_service(|service| {
-            service.squash_commits(hashes)?;
+            service.squash_commits(hashes, source)?;
             Ok(service.load_repo(COMMIT_LOAD_LIMIT))
         })
     }
@@ -566,9 +570,14 @@ impl CommitOps for GitRepositoryGateway {
         self.with_service(|service| service.revert_commit(&commit_hash, immediate_commit))
     }
 
-    fn reword_commit(&self, hash: String, new_message: String) -> Result<RepoSnapshot, GitError> {
+    fn reword_commit(
+        &self,
+        hash: String,
+        new_message: String,
+        source: &crate::services::RewriteSource,
+    ) -> Result<RepoSnapshot, GitError> {
         self.with_service(|service| {
-            service.reword_commit(&hash, &new_message)?;
+            service.reword_commit(&hash, &new_message, source)?;
             Ok(service.load_repo(COMMIT_LOAD_LIMIT))
         })
     }

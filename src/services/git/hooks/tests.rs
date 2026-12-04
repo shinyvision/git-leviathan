@@ -156,7 +156,11 @@ fn rewording_head_runs_post_rewrite_amend() {
     let mut service = GitService::open(temp.path_str()).unwrap();
 
     service
-        .reword_commit(&old.to_string(), "Better message")
+        .reword_commit(
+            &old.to_string(),
+            "Better message",
+            &service.rewrite_source(),
+        )
         .unwrap();
 
     let new = head_commit(&repo);
@@ -179,7 +183,10 @@ fn squash_runs_post_rewrite_rebase_with_every_squashed_commit() {
     let mut service = GitService::open(temp.path_str()).unwrap();
 
     service
-        .squash_commits(vec![newer.to_string(), older.to_string()])
+        .squash_commits(
+            vec![newer.to_string(), older.to_string()],
+            &service.rewrite_source(),
+        )
         .unwrap();
 
     let squashed = head_commit(&repo);

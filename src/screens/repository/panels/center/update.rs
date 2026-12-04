@@ -520,9 +520,11 @@ pub(in crate::screens::repository) fn update(
                     .filter_map(|&idx| ctx.data.commit_hash(idx))
                     .collect();
                 let position = ctx.input.last_pointer_position.unwrap_or(Point::ORIGIN);
+                let source = ctx.rewrite_source();
                 ctx.data
                     .branch_popout
                     .open_commit_context_menu(CommitContextMenuState {
+                        source,
                         commit_idx,
                         commit_hash: hash,
                         position,
@@ -643,9 +645,9 @@ pub(in crate::screens::repository) fn update(
                 ));
             panel.restore_center_list_scroll()
         }
-        CenterAction::SquashCommitsRequested { indices: _, hashes } => {
+        CenterAction::SquashCommitsRequested { source, hashes } => {
             ctx.data.branch_popout.close_context_menu();
-            squash_commits(ctx, hashes)
+            squash_commits(ctx, hashes, source)
         }
         CenterAction::SquashSelectedCommitsRequested => {
             ctx.data.branch_popout.close_context_menu();
@@ -660,7 +662,7 @@ pub(in crate::screens::repository) fn update(
             if hashes.len() < 2 {
                 return Task::none();
             }
-            squash_commits(ctx, hashes)
+            squash_commits(ctx, hashes, ctx.rewrite_source())
         }
         CenterAction::CenterListScrolled(viewport) => {
             let viewport_changed = panel.center_list.update(viewport);
@@ -914,7 +916,11 @@ fn action_focuses_center(action: &CenterAction) -> bool {
     )
 }
 
-fn squash_commits(ctx: &mut ScreenCtx<'_>, hashes: Vec<String>) -> Task<Message> {
+fn squash_commits(
+    ctx: &mut ScreenCtx<'_>,
+    hashes: Vec<String>,
+    source: crate::services::RewriteSource,
+) -> Task<Message> {
     let Some(operation_id) = ctx.data.operations.begin_write() else {
         return Task::none();
     };
@@ -923,7 +929,7 @@ fn squash_commits(ctx: &mut ScreenCtx<'_>, hashes: Vec<String>) -> Task<Message>
     let tab_id = ctx.tab_id;
     Task::perform(
         git_write_work(move || {
-            repo.squash_commits(hashes)
+            repo.squash_commits(hashes, &source)
                 .map(|s| presenter.project_loaded(s))
         }),
         move |result| {

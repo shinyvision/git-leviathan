@@ -149,7 +149,7 @@ pub enum CenterAction {
     ResizeReleased,
     None,
     SquashCommitsRequested {
-        indices: Vec<usize>,
+        source: crate::services::RewriteSource,
         hashes: Vec<String>,
     },
     SquashSelectedCommitsRequested,
@@ -236,6 +236,11 @@ pub enum DetailAction {
     RewordStarted {
         hash: String,
         original_message: String,
+    },
+    RewordPreviewLoaded {
+        source: crate::services::RewriteSource,
+        hash: String,
+        count: Option<usize>,
     },
     RewordCanceled,
     RewordConfirmed,

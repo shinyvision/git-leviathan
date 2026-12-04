@@ -704,7 +704,7 @@ pub fn commit_context_menu(
                     format!("Squash {} commits", state.selected_indices.len()),
                     Some(Message::repo(RepositoryMessage::Center(
                         CenterAction::SquashCommitsRequested {
-                            indices: state.selected_indices.clone(),
+                            source: state.source.clone(),
                             hashes: state.selected_hashes.clone(),
                         },
                     ))),

@@ -28,7 +28,6 @@ pub(super) fn reword_message_view<'a>(
     commit: &'a Commit,
     reword: Option<RewordViewModel<'a>>,
     allowed: bool,
-    descendant_count: usize,
 ) -> Element<'a, Message> {
     if let Some(reword) = reword {
         let editor = text_editor(reword.content)
@@ -44,15 +43,12 @@ pub(super) fn reword_message_view<'a>(
             .height(Length::Fixed(180.0))
             .style(detail_text_editor_style);
 
-        let info = text(format!(
-            "Rewording this commit message will cause {} {} to be rebased.",
-            descendant_count,
-            if descendant_count == 1 {
-                "commit"
-            } else {
-                "commits"
-            }
-        ))
+        let info = text(match reword.descendant_count {
+            Some(0) => "Only this commit will be rewritten.".to_owned(),
+            Some(1) => "Rewording also rewrites 1 descendant commit.".to_owned(),
+            Some(n) => format!("Rewording also rewrites {n} descendant commits."),
+            None => "Rewording also rewrites any descendant commits on this branch.".to_owned(),
+        })
         .size(theme::FONT_SM)
         .style(style::dim_text);
 

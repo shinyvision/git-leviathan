@@ -35,8 +35,6 @@ pub(in crate::screens::repository) struct DetailViewModel<'a> {
     pub(in crate::screens::repository) reword: Option<RewordViewModel<'a>>,
     /// Whether the selected commit can be reworded (on first-parent chain from HEAD).
     pub(in crate::screens::repository) reword_allowed: bool,
-    /// Number of commits that would be rebased if the selected commit were reworded.
-    pub(in crate::screens::repository) reword_descendant_count: usize,
     /// Whether to show the "Copied" tooltip next to the commit SHA chip.
     pub(in crate::screens::repository) copied_sha_flash: bool,
     pub(in crate::screens::repository) dirty_actions_busy: bool,
@@ -52,6 +50,7 @@ pub(in crate::screens::repository) struct DetailViewModel<'a> {
 
 #[derive(Debug, Clone)]
 pub(in crate::screens::repository) struct RewordViewModel<'a> {
+    pub(in crate::screens::repository) descendant_count: Option<usize>,
     pub(in crate::screens::repository) content: &'a text_editor::Content,
 }
 
@@ -70,6 +69,8 @@ pub(in crate::screens::repository) struct DetailPanel {
 }
 
 struct RewordEditState {
+    descendant_count: Option<usize>,
+    source: crate::services::RewriteSource,
     hash: String,
     content: text_editor::Content,
     needs_focus: bool,
@@ -603,31 +604,41 @@ impl DetailPanel {
         &mut self,
         hash: String,
         original_message: String,
+        source: crate::services::RewriteSource,
     ) {
         self.reword_state = Some(RewordEditState {
+            descendant_count: None,
+            source,
             hash,
             content: text_editor::Content::with_text(&original_message),
             needs_focus: true,
         });
     }
 
+    pub(super) fn set_reword_preview(
+        &mut self,
+        source: &crate::services::RewriteSource,
+        hash: &str,
+        count: Option<usize>,
+    ) {
+        if let Some(editor) = self
+            .reword_state
+            .as_mut()
+            .filter(|s| s.hash == hash && &s.source == source)
+        {
+            editor.descendant_count = count;
+        }
+    }
+
     pub(in crate::screens::repository) fn cancel_reword(&mut self) {
         self.reword_state = None;
     }
 
-    pub(in crate::screens::repository) fn reword_state_for(
+    pub(in crate::screens::repository) fn reword_active(
         &self,
-        hash: &str,
-    ) -> Option<&text_editor::Content> {
-        self.reword_state
-            .as_ref()
-            .filter(|s| s.hash == hash)
-            .map(|s| &s.content)
-    }
-
-    pub(in crate::screens::repository) fn reword_active(&self) -> Option<(&str, String)> {
+    ) -> Option<(&str, String, &crate::services::RewriteSource)> {
         let s = self.reword_state.as_ref()?;
-        Some((&s.hash, dirty_commit_message_text(&s.content)))
+        Some((&s.hash, dirty_commit_message_text(&s.content), &s.source))
     }
 
     pub(in crate::screens::repository) fn request_reword_focus(&mut self) {
@@ -689,17 +700,21 @@ impl DetailPanel {
         };
 
         let selected = data.selected_commit(selection.selected_commit());
-        let (reword, reword_allowed, reword_descendant_count) = if let Some(commit) = selected {
-            let dist = data.snapshot.first_parent_distance_from_head(&commit.hash);
-            let allowed = matches!(commit.kind, crate::core::CommitKind::Commit) && dist.is_some();
-            let count = dist.unwrap_or(0);
-            let editing = self
-                .reword_state_for(&commit.hash)
-                .map(|content| RewordViewModel { content });
-            (editing, allowed, count)
-        } else {
-            (None, false, 0)
-        };
+        let reword = self
+            .reword_state
+            .as_ref()
+            .filter(|s| selected.is_some_and(|c| c.hash == s.hash))
+            .map(|s| RewordViewModel {
+                content: &s.content,
+                descendant_count: s.descendant_count,
+            });
+        let reword_allowed = selected.is_some_and(|commit| {
+            commit.kind == crate::core::CommitKind::Commit
+                && data
+                    .snapshot
+                    .first_parent_distance_from_head(&commit.hash)
+                    .is_some()
+        });
 
         let actions_busy = data.operations.is_writing();
         let fast_actions_busy = actions_busy;
@@ -719,7 +734,6 @@ impl DetailPanel {
             merged_diff,
             reword,
             reword_allowed,
-            reword_descendant_count,
             copied_sha_flash: self.copied_sha_flash,
             dirty_actions_busy: actions_busy,
             dirty_fast_actions_busy: fast_actions_busy,

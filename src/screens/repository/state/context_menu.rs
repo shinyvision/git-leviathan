@@ -74,6 +74,7 @@ pub(in crate::screens::repository) struct ResetHoverTracker {
 /// State for commit context menu (right-clicking a commit).
 #[derive(Debug, Clone)]
 pub(in crate::screens::repository) struct CommitContextMenuState {
+    pub(in crate::screens::repository) source: crate::services::RewriteSource,
     pub(in crate::screens::repository) commit_idx: usize,
     pub(in crate::screens::repository) commit_hash: String,
     pub(in crate::screens::repository) position: Point,

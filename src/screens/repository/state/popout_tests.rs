@@ -42,6 +42,7 @@ fn context_menu_state(branch_name: &str) -> ContextMenuState {
 
 fn commit_context_menu_state() -> CommitContextMenuState {
     CommitContextMenuState {
+        source: Default::default(),
         commit_idx: 5,
         commit_hash: "abc123".to_string(),
         position: Point::ORIGIN,

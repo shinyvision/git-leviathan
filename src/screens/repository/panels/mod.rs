@@ -70,3 +70,13 @@ pub(in crate::screens::repository) struct ScreenCtx<'a> {
     pub merged_diff: &'a mut MergedDiffCache,
     pub fleet: &'a mut crate::screens::repository::state::GatewayFleet,
 }
+
+impl ScreenCtx<'_> {
+    fn rewrite_source(&self) -> crate::services::RewriteSource {
+        crate::services::RewriteSource {
+            worktree: self.fleet.active_path().to_owned(),
+            branch: self.data.snapshot.current_branch().to_owned(),
+            head: self.data.snapshot.head_hash().map(str::to_owned),
+        }
+    }
+}
