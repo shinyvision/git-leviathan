@@ -258,6 +258,7 @@ fn native_file_diff(
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
+        "--submodule=short",
         "--full-index",
         "--find-renames",
         "--src-prefix=a/",
@@ -1281,6 +1282,62 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.content == "Binary file changed"));
+    }
+
+    #[test]
+    fn split_index_gitlink_diff_retains_both_ids_under_submodule_display_settings() {
+        let (temp, repo) = init_test_repo("submodule_diff_formats");
+        let (source, original) = init_test_repo("submodule_diff_source");
+        let git = |args: &[&str]| {
+            let out =
+                super::super::process::spawn_git_command(temp.path_str(), args, "set up submodule")
+                    .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--",
+            source.path_str(),
+            "module",
+        ]);
+        configure_test_signature(&repo);
+        git(&["commit", "-m", "track submodule"]);
+        let old = original.head().unwrap().target().unwrap();
+        let module = temp.path.join("module");
+        write_file(&module, "tracked.txt", "changed");
+        let new = commit_all(
+            &git2::Repository::open(module).unwrap(),
+            "new submodule version",
+        );
+        git(&["update-index", "--split-index"]);
+        let service = GitService::open(temp.path_str()).unwrap();
+        for staged in [false, true] {
+            if staged {
+                git(&["add", "--", "module"]);
+            }
+            for format in ["short", "log", "diff"] {
+                repo.config()
+                    .unwrap()
+                    .set_str("diff.submodule", format)
+                    .unwrap();
+                let diff = service.load_working_tree_diff("module", staged).unwrap();
+                for id in [old, new] {
+                    assert!(
+                        diff.lines
+                            .iter()
+                            .any(|line| line.content == format!("Subproject commit {id}")),
+                        "{format}, staged={staged}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

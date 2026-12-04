@@ -67,8 +67,12 @@ fn fetch_configured_remote(service: &GitService, remote_name: &str) -> Result<()
         .into_owned();
 
     let op = format!("fetch '{remote_name}'");
-    let output =
-        spawn_git_command_with_timeout(&repo_dir, &["fetch", remote_name], &op, FETCH_TIMEOUT)?;
+    let output = spawn_git_command_with_timeout(
+        &repo_dir,
+        &["fetch", "--", remote_name],
+        &op,
+        FETCH_TIMEOUT,
+    )?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -150,7 +154,7 @@ mod tests {
         let (backup_temp, _backup_repo) = init_bare_test_repo("fetch_one_backup");
 
         add_file_remote(&repo, "origin", origin_temp.path_str());
-        add_file_remote(&repo, "backup", backup_temp.path_str());
+        add_file_remote(&repo, "--dry-run", backup_temp.path_str());
 
         create_branch(&repo, "origin-only");
         push_refspec(
@@ -161,20 +165,20 @@ mod tests {
         create_branch(&repo, "backup-only");
         push_refspec(
             &repo,
-            "backup",
+            "--dry-run",
             "refs/heads/backup-only:refs/heads/backup-only",
         );
         remove_remote_branch(&repo, "origin/origin-only");
-        remove_remote_branch(&repo, "backup/backup-only");
+        remove_remote_branch(&repo, "--dry-run/backup-only");
 
         let mut service = GitService::open(temp_repo.path_str()).expect("failed to open service");
         service
-            .fetch_remote_refs("backup")
+            .fetch_remote_refs("--dry-run")
             .expect("fetch backup should succeed");
 
         let repo = Repository::open(temp_repo.path_str()).expect("failed to reopen repo");
         assert!(!has_remote_branch(&repo, "origin/origin-only"));
-        assert!(has_remote_branch(&repo, "backup/backup-only"));
+        assert!(has_remote_branch(&repo, "--dry-run/backup-only"));
     }
 
     #[test]

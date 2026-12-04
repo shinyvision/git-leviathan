@@ -165,7 +165,7 @@ fn hooks_dir(repo: &Repository) -> PathBuf {
 
 /// The git directory shared by all worktrees. A linked worktree's git
 /// directory names it in its `commondir` file.
-fn common_dir(repo: &Repository) -> PathBuf {
+pub(super) fn common_dir(repo: &Repository) -> PathBuf {
     let git_dir = repo.path();
     match std::fs::read_to_string(git_dir.join("commondir")) {
         Ok(common) => git_dir.join(common.trim()),

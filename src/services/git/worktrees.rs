@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::process::spawn_git_command;
 use crate::core::WorktreeInfo;
@@ -12,20 +12,69 @@ use super::hooks::{self, PostHook};
 use super::GitService;
 
 pub(super) fn list_worktrees(service: &GitService) -> Result<Vec<WorktreeInfo>, GitError> {
+    Ok(registered_worktrees(service)?
+        .into_iter()
+        .map(|(worktree, _)| worktree)
+        .collect())
+}
+
+pub(super) fn ensure_branch_available(
+    service: &GitService,
+    name: &str,
+    allow_current: bool,
+) -> Result<(), GitError> {
+    let current = service
+        .repo
+        .path()
+        .canonicalize()
+        .map_err(|e| GitError::Other(e.to_string()))?;
+    let reference = format!("refs/heads/{name}");
+    for (worktree, admin) in registered_worktrees(service)? {
+        let pending = match std::fs::read(admin.join("rebase-merge/update-refs")) {
+            Ok(bytes) => bytes
+                .split(|&c| c == b'\n')
+                .any(|line| line == reference.as_bytes()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(GitError::Other(format!(
+                    "read queued rebase references: {e}"
+                )))
+            }
+        };
+        let active = allow_current
+            && admin == current
+            && service.current_branch_name().as_deref() == Some(name);
+        if pending || (worktree.branch_name == name && !active) {
+            return Err(GitError::CheckoutFailed {
+                branch: name.into(),
+                reason: format!(
+                    "already checked out or reserved at '{}'",
+                    worktree.path.display()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn registered_worktrees(service: &GitService) -> Result<Vec<(WorktreeInfo, PathBuf)>, GitError> {
     let mut results = Vec::new();
 
     let primary_path = primary_repository_path(&service.repo)?;
     let primary = open_repository(&primary_path)
         .map_err(|e| wrap_git2_error("open primary repository", e))?;
-    let (primary_head, primary_branch) = head_info_for_workdir(&primary_path)?;
-    results.push(WorktreeInfo {
-        path: primary_path,
-        branch_name: primary_branch,
-        head_hash: primary_head,
-        is_primary: true,
-        is_locked: false,
-        is_prunable: false,
-    });
+    let (primary_head, primary_branch) = primary_head_info(&primary);
+    results.push((
+        WorktreeInfo {
+            path: primary_path,
+            branch_name: primary_branch,
+            head_hash: primary_head,
+            is_primary: true,
+            is_locked: false,
+            is_prunable: false,
+        },
+        primary.path().to_owned(),
+    ));
 
     let names = service
         .repo
@@ -69,29 +118,30 @@ pub(super) fn list_worktrees(service: &GitService) -> Result<Vec<WorktreeInfo>, 
                 )
             };
         let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-        results.push(WorktreeInfo {
-            path: canonical,
-            branch_name,
-            head_hash,
-            is_primary: false,
-            is_locked,
-            is_prunable,
-        });
+        results.push((
+            WorktreeInfo {
+                path: canonical,
+                branch_name,
+                head_hash,
+                is_primary: false,
+                is_locked,
+                is_prunable,
+            },
+            admin,
+        ));
     }
 
     Ok(results)
 }
 
-fn head_info_for_workdir(path: &Path) -> Result<(String, String), GitError> {
-    let repo = open_repository(path)
-        .map_err(|e| wrap_git2_error(&format!("open workdir '{}'", path.display()), e))?;
+fn primary_head_info(repo: &git2::Repository) -> (String, String) {
     if repo.is_bare()
         && repo
             .config()
             .and_then(|c| c.get_bool("core.bare"))
             .unwrap_or(true)
     {
-        return Ok((String::new(), String::new()));
+        return (String::new(), String::new());
     }
     let head = repo.head().ok();
     let head_hash = head
@@ -107,9 +157,16 @@ fn head_info_for_workdir(path: &Path) -> Result<(String, String), GitError> {
         None
     };
     let branch_name = branch_name
+        .or_else(|| {
+            repo.find_reference("HEAD").ok().and_then(|head| {
+                head.symbolic_target()?
+                    .strip_prefix("refs/heads/")
+                    .map(str::to_owned)
+            })
+        })
         .or_else(|| head.as_ref().and_then(|h| h.shorthand().map(str::to_owned)))
         .unwrap_or_default();
-    Ok((head_hash, branch_name))
+    (head_hash, branch_name)
 }
 
 fn reserved_branch(admin: &Path) -> Option<String> {
@@ -177,6 +234,11 @@ pub(super) fn add_worktree(
         .and_then(|n| n.to_str())
         .ok_or_else(|| GitError::Other(format!("invalid worktree path '{}'", path.display())))?;
 
+    let branch = new_branch_name.unwrap_or_else(|| {
+        ref_to_checkout
+            .strip_prefix("refs/heads/")
+            .unwrap_or(ref_to_checkout)
+    });
     // An offline worktree still owns its administrative files. Reclaim
     // stale entries only for this path, respecting Git's worktree lock.
     if let Ok(existing) = service.repo.find_worktree(name) {
@@ -203,11 +265,7 @@ pub(super) fn add_worktree(
         })?;
     }
 
-    let branch = new_branch_name.unwrap_or_else(|| {
-        ref_to_checkout
-            .strip_prefix("refs/heads/")
-            .unwrap_or(ref_to_checkout)
-    });
+    ensure_branch_available(service, branch, false)?;
     let create = match service.repo.find_branch(branch, git2::BranchType::Local) {
         Ok(_) => false,
         Err(e) if e.code() == git2::ErrorCode::NotFound && new_branch_name.is_some() => true,
@@ -471,6 +529,92 @@ mod tests {
         assert_eq!(
             std::fs::read(linked.join("tracked.txt")).unwrap(),
             b"base\n"
+        );
+    }
+
+    #[test]
+    fn orphan_branch_stays_with_its_worktree_until_its_owner_checks_out_the_remote() {
+        use crate::services::test_support::{
+            create_branch, create_remote_tracking_branch, write_file,
+        };
+        let (temp, repo) = init_test_repo("unborn_worktree_owner");
+        let primary = GitService::open(temp.path_str()).unwrap();
+        let original = primary.current_branch_name().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let peer = dir.path().join("peer");
+        add_worktree(&primary, &peer, Some("peer"), &original).unwrap();
+        let mut other = GitService::open(peer.to_str().unwrap()).unwrap();
+        repo.remote("origin", temp.path_str()).unwrap();
+        create_remote_tracking_branch(&repo, "origin/unborn");
+        create_branch(&repo, "for-rename");
+        let oid = repo.head().unwrap().target().unwrap().to_string();
+        let git = |args: &[&str]| {
+            let out = spawn_git_command(temp.path_str(), args, "set up orphan branch").unwrap();
+            assert!(out.status.success(), "{}", process_output_detail(&out));
+            out.stdout
+        };
+        git(&["switch", "--orphan", "unborn"]);
+        write_file(&temp.path, "draft", "first draft");
+        git(&["add", "draft"]);
+        let before = git(&["status", "--porcelain", "--branch"]);
+        assert!(other.checkout_remote_branch("origin/unborn").is_err());
+        assert!(other.create_branch_at_commit("unborn", &oid).is_err());
+        assert!(other.rename_branch("for-rename", "unborn", false).is_err());
+        assert!(
+            add_worktree(&other, &dir.path().join("third"), Some("unborn"), &original).is_err()
+        );
+        assert_eq!(git(&["status", "--porcelain", "--branch"]), before);
+        assert!(repo
+            .config()
+            .unwrap()
+            .get_string("branch.unborn.remote")
+            .is_err());
+        let mut owner = primary;
+        let lock = repo.path().join("config.lock");
+        std::fs::write(&lock, "busy").unwrap();
+        assert!(owner.checkout_remote_branch("origin/unborn").is_err());
+        assert_eq!(git(&["status", "--porcelain", "--branch"]), before);
+        assert_eq!(std::fs::read(&lock).unwrap(), b"busy");
+        std::fs::remove_file(lock).unwrap();
+        owner.checkout_remote_branch("origin/unborn").unwrap();
+        assert_eq!(git(&["show", ":draft"]), b"first draft");
+        assert_eq!(
+            std::fs::read(temp.path.join("tracked.txt")).unwrap(),
+            b"base\n"
+        );
+        assert_eq!(git(&["diff", "--cached", "--name-only"]), b"draft\n");
+    }
+
+    #[test]
+    fn fast_forward_respects_intermediate_branches_queued_in_another_rebase() {
+        use crate::services::test_support::{commit_all, create_branch, write_file};
+        let (temp, repo) = init_test_repo("queued_rebase_ownership");
+        let mut primary = GitService::open(temp.path_str()).unwrap();
+        let main = primary.current_branch_name().unwrap();
+        let original = repo.head().unwrap().target().unwrap();
+        create_branch(&repo, "intermediate");
+        let dir = tempfile::tempdir().unwrap();
+        let peer = dir.path().join("peer");
+        add_worktree(&primary, &peer, Some("peer"), &main).unwrap();
+        let peer_repo = git2::Repository::open(peer).unwrap();
+        let state = peer_repo.path().join("rebase-merge");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::write(
+            state.join("update-refs"),
+            format!(
+                "refs/heads/intermediate\n{original}\n{}\n",
+                git2::Oid::zero()
+            ),
+        )
+        .unwrap();
+        write_file(&temp.path, "tracked.txt", "next");
+        commit_all(&repo, "advance main");
+        assert!(primary
+            .fast_forward_branch_to_branch("intermediate", &main)
+            .is_err());
+        assert_eq!(
+            repo.refname_to_id("refs/heads/intermediate").unwrap(),
+            original
         );
     }
 
