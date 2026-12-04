@@ -174,7 +174,9 @@ pub(in crate::screens::repository) fn update(
             let repo = ctx.repository.clone();
             let presenter = ctx.presenter.clone();
             let tab_id = ctx.tab_id;
-            let checkout_ref = remote_ref.unwrap_or_else(|| branch_name.clone());
+            let checkout_ref = remote_ref
+                .map(|name| format!("refs/remotes/{name}"))
+                .unwrap_or_else(|| branch_name.clone());
             Task::perform(
                 git_write_work(move || {
                     repo.checkout_remote_branch(&checkout_ref)

@@ -98,7 +98,10 @@ pub(crate) fn remote_ref(dialog: &Dialog) -> Option<String> {
     if !is_dialog(dialog) {
         return None;
     }
-    Some(dialog.data_value(DATA_REMOTE_REF)?.to_string())
+    Some(format!(
+        "refs/remotes/{}",
+        dialog.data_value(DATA_REMOTE_REF)?
+    ))
 }
 
 pub(crate) fn new_branch_input(dialog: &Dialog) -> Option<String> {

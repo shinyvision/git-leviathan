@@ -1,4 +1,4 @@
-use git2::{Oid, RepositoryState, Status, StatusEntry, StatusOptions, StatusShow};
+use git2::{Oid, RepositoryState, StatusShow};
 #[cfg(test)]
 use std::path::Path;
 
@@ -13,59 +13,25 @@ use super::rebase;
 use super::GitService;
 
 pub(super) fn load_dirty_snapshot(service: &GitService) -> Option<DirtySnapshot> {
-    let mut options = StatusOptions::new();
-    options
-        .show(StatusShow::IndexAndWorkdir)
-        .include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .renames_head_to_index(true)
-        .renames_index_to_workdir(true);
-
     let mut conflicted_files = Vec::new();
     let mut staged_files = Vec::new();
     let mut unstaged_files = Vec::new();
-    if super::helpers::sparse_checkout(&service.repo) {
-        for entry in native_status(&service.repo, true).ok()? {
-            if entry.conflicted() {
-                conflicted_files.push(ChangedFile {
-                    path: entry.path,
-                    kind: ChangeKind::Modified,
-                });
-            } else {
-                if let Some(kind) = entry.kind(true) {
-                    staged_files.push(ChangedFile {
-                        path: entry.path.clone(),
-                        kind,
-                    });
-                }
-                if let Some(kind) = entry.kind(false) {
-                    unstaged_files.push(ChangedFile {
-                        path: entry.path,
-                        kind,
-                    });
-                }
-            }
-        }
-    } else {
-        let statuses = service.repo.statuses(Some(&mut options)).ok()?;
-        for entry in statuses.iter() {
-            let status = entry.status();
-            if status.is_conflicted() {
-                conflicted_files.push(ChangedFile {
-                    path: status_path(&entry, StatusShow::IndexAndWorkdir),
-                    kind: ChangeKind::Modified,
-                });
-                continue;
-            }
-            if let Some(kind) = staged_change_kind(status) {
+    for entry in native_status(&service.repo, true).ok()? {
+        if entry.conflicted() {
+            conflicted_files.push(ChangedFile {
+                path: entry.path,
+                kind: ChangeKind::Modified,
+            });
+        } else {
+            if let Some(kind) = entry.kind(true) {
                 staged_files.push(ChangedFile {
-                    path: status_path(&entry, StatusShow::Index),
+                    path: entry.path.clone(),
                     kind,
                 });
             }
-            if let Some(kind) = unstaged_change_kind(status) {
+            if let Some(kind) = entry.kind(false) {
                 unstaged_files.push(ChangedFile {
-                    path: status_path(&entry, StatusShow::Workdir),
+                    path: entry.path,
                     kind,
                 });
             }
@@ -141,7 +107,96 @@ fn native_status(repo: &git2::Repository, renames: bool) -> Result<Vec<StatusRec
             from,
         });
     }
+    if renames {
+        pair_unstaged_renames(repo, &mut records);
+    }
     Ok(records)
+}
+
+/// Git status lists an unstaged move as a deletion and an untracked file.
+/// Pair only changes that Git also identifies as a rename in a private index.
+fn pair_unstaged_renames(repo: &git2::Repository, records: &mut [StatusRecord]) {
+    use std::collections::HashMap;
+    if !records
+        .iter()
+        .any(|r| r.kind(false) == Some(ChangeKind::Deleted))
+    {
+        return;
+    }
+    let mut deleted = HashMap::new();
+    let mut added = HashMap::new();
+    for (i, row) in records.iter().enumerate() {
+        if row.xy == *b"??" {
+            added.insert(row.path.clone(), i);
+        }
+        if row.kind(false) == Some(ChangeKind::Deleted) {
+            deleted.insert(row.path.clone(), i);
+        }
+    }
+    if added.is_empty() {
+        return;
+    }
+    let additions = added.keys().cloned().collect::<Vec<_>>();
+    let Ok(pairs) = unstaged_renames(repo, &additions) else {
+        return;
+    };
+    for (old, new) in pairs {
+        if let (Some(&i), Some(&j)) = (deleted.get(&old), added.get(&new)) {
+            records[i].xy[1] = b' ';
+            records[j].xy = *b" R";
+            records[j].from = Some(old);
+        }
+    }
+}
+
+fn unstaged_renames(
+    repo: &git2::Repository,
+    additions: &[String],
+) -> Result<Vec<(String, String)>, GitError> {
+    let dir = command_dir(repo)?;
+    let scratch = tempfile::tempdir().map_err(|e| GitError::Other(e.to_string()))?;
+    let index = scratch.path().join("index");
+    std::fs::copy(repo.path().join("index"), &index).map_err(|e| GitError::Other(e.to_string()))?;
+    let mut options = std::ffi::OsString::from("core.hooksPath=");
+    options.push(repo.path().join("HEAD"));
+    let mut add = std::process::Command::new("git");
+    add.current_dir(&dir)
+        .env("GIT_INDEX_FILE", &index)
+        .arg("-c")
+        .arg(options)
+        .args([
+            "-c",
+            "core.splitIndex=false",
+            "--literal-pathspecs",
+            "add",
+            "--intent-to-add",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ]);
+    let output = spawn_program(add, &path_input(additions)?, "prepare rename comparison")?;
+    if !output.status.success() {
+        return Err(GitError::Other(process_output_detail(&output)));
+    }
+    let mut diff = std::process::Command::new("git");
+    diff.current_dir(dir).env("GIT_INDEX_FILE", &index).args([
+        "diff",
+        "--name-status",
+        "-z",
+        "--find-renames",
+        "--diff-filter=R",
+    ]);
+    let output = super::process::capture_program(diff, "compare rename candidates", None)?;
+    if !output.status.success() {
+        return Err(GitError::Other(process_output_detail(&output)));
+    }
+    let mut fields = output.stdout.split(|b| *b == 0);
+    let mut pairs = Vec::new();
+    while let (Some(kind), Some(old), Some(new)) = (fields.next(), fields.next(), fields.next()) {
+        if kind.starts_with(b"R") {
+            pairs.push((super::paths::from_bytes(old), super::paths::from_bytes(new)));
+        }
+    }
+    Ok(pairs)
 }
 
 pub(super) fn operation_for_repo(repo: &git2::Repository) -> WorkingTreeOperation {
@@ -621,42 +676,13 @@ fn expand_rename_sources(
     if paths.is_empty() {
         return Ok(paths);
     }
-    if super::helpers::sparse_checkout(repo) {
-        for entry in native_status(repo, true)? {
-            if entry.kind(matches!(side, StatusShow::Index)) == Some(ChangeKind::Renamed)
-                && paths.contains(&entry.path)
-            {
-                if let Some(old) = entry.from.filter(|old| !paths.contains(old)) {
-                    paths.push(old);
-                }
+    for entry in native_status(repo, true)? {
+        if entry.kind(matches!(side, StatusShow::Index)) == Some(ChangeKind::Renamed)
+            && paths.contains(&entry.path)
+        {
+            if let Some(old) = entry.from.filter(|old| !paths.contains(old)) {
+                paths.push(old);
             }
-        }
-        return Ok(paths);
-    }
-    let mut options = StatusOptions::new();
-    options
-        .show(side)
-        .include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .renames_head_to_index(true)
-        .renames_index_to_workdir(true);
-    let statuses = repo
-        .statuses(Some(&mut options))
-        .map_err(|e| wrap_git2_error("inspect renames", e))?;
-    for entry in statuses.iter() {
-        let Some(delta) = status_delta(&entry, side) else {
-            continue;
-        };
-        let (Some(old), Some(new)) = (delta.old_file().path(), delta.new_file().path()) else {
-            continue;
-        };
-        if old == new {
-            continue;
-        }
-        let old = super::paths::display(old);
-        let new = super::paths::display(new);
-        if paths.contains(&new) && !paths.contains(&old) {
-            paths.push(old);
         }
     }
     Ok(paths)
@@ -675,55 +701,6 @@ fn head_object(service: &GitService) -> Result<Option<git2::Object<'_>>, GitErro
         }
         Err(err) => Err(wrap_git2_error("read HEAD", err)),
     }
-}
-
-fn staged_change_kind(status: Status) -> Option<ChangeKind> {
-    if status.is_index_renamed() {
-        Some(ChangeKind::Renamed)
-    } else if status.is_index_new() {
-        Some(ChangeKind::Added)
-    } else if status.is_index_deleted() {
-        Some(ChangeKind::Deleted)
-    } else if status.is_index_modified() || status.is_index_typechange() {
-        Some(ChangeKind::Modified)
-    } else {
-        None
-    }
-}
-
-fn unstaged_change_kind(status: Status) -> Option<ChangeKind> {
-    if status.is_wt_renamed() {
-        Some(ChangeKind::Renamed)
-    } else if status.is_wt_new() {
-        Some(ChangeKind::Added)
-    } else if status.is_wt_deleted() {
-        Some(ChangeKind::Deleted)
-    } else if status.is_wt_modified() || status.is_wt_typechange() || status.is_conflicted() {
-        Some(ChangeKind::Modified)
-    } else {
-        None
-    }
-}
-
-fn status_delta<'a>(entry: &'a StatusEntry<'_>, side: StatusShow) -> Option<git2::DiffDelta<'a>> {
-    match side {
-        StatusShow::Index => entry.head_to_index(),
-        StatusShow::Workdir => entry.index_to_workdir(),
-        StatusShow::IndexAndWorkdir => entry.index_to_workdir().or_else(|| entry.head_to_index()),
-    }
-}
-
-fn status_path(entry: &StatusEntry<'_>, side: StatusShow) -> String {
-    status_delta(entry, side)
-        .and_then(|delta| {
-            delta
-                .new_file()
-                .path()
-                .or_else(|| delta.old_file().path())
-                .map(super::paths::display)
-        })
-        .or_else(|| entry.path().map(ToString::to_string))
-        .unwrap_or_default()
 }
 
 fn commit_message(summary: &str, description: &str) -> String {
@@ -882,6 +859,38 @@ mod tests {
     }
 
     #[test]
+    fn split_index_keeps_unstaged_renames_and_stages_only_the_selection() {
+        let (temp, _) = init_test_repo("split_index_actions");
+        let service = GitService::open(temp.path_str()).unwrap();
+        for args in [
+            vec!["config", "core.splitIndex", "true"],
+            vec!["update-index", "--split-index"],
+        ] {
+            assert!(
+                spawn_git_command(temp.path_str(), &args, "enable split index")
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        std::fs::rename(temp.path.join("tracked.txt"), temp.path.join("moved")).unwrap();
+        write_file(&temp.path, "separate", "separate draft");
+        let dirty = load_dirty_snapshot(&service).unwrap();
+        assert_eq!(dirty.unstaged_files.len(), 2);
+        assert!(dirty
+            .unstaged_files
+            .iter()
+            .any(|file| file.path == "moved" && file.kind == ChangeKind::Renamed));
+        let diff = service.load_working_tree_diff("moved", false).unwrap();
+        assert_eq!(diff.old_file_content, diff.new_file_content);
+        assert_eq!(diff.lines[0].content, "Renamed from tracked.txt");
+        stage_files(&service, &["moved".to_owned()]).unwrap();
+        let dirty = load_dirty_snapshot(&service).unwrap();
+        assert_eq!(dirty.staged_files.len(), 1);
+        assert_eq!(dirty.unstaged_files[0].path, "separate");
+    }
+
+    #[test]
     fn sparse_worktree_round_trip_matches_git_with_either_index_format() {
         for index_mode in ["--sparse-index", "--no-sparse-index"] {
             let (temp, repo) = init_test_repo("sparse_roundtrip");
@@ -948,6 +957,10 @@ mod tests {
         std::fs::write(&path, &original).unwrap();
         service.stage_all_dirty_changes().unwrap();
         service.commit_dirty_changes("encoded file", "").unwrap();
+        let replacement = temp.path.join("editor-save");
+        std::fs::write(&replacement, &original).unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        assert!(load_dirty_snapshot(&service).is_none());
         std::fs::write(&path, utf16("updated\n")).unwrap();
         let diff = service
             .load_working_tree_diff("draft.utf16", false)

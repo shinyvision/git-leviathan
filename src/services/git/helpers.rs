@@ -89,7 +89,11 @@ pub(super) fn git_files(
     super::process::capture_program(command, args[0], None)
 }
 
-pub(super) fn sparse_checkout(repo: &Repository) -> bool {
+pub(super) fn requires_native_diff(repo: &Repository) -> bool {
+    if repo.index().and_then(|mut i| i.read(false)).is_err() {
+        return true;
+    }
+
     git2::Config::open(&repo.path().join("config.worktree"))
         .ok()
         .and_then(|c| c.get_bool("core.sparseCheckout").ok())
@@ -131,12 +135,13 @@ pub(super) fn index_entry(repo: &Repository, path: &str) -> Option<(Oid, u32)> {
 /// Whether the repository index currently records merge conflicts. Errors
 /// reading the index are treated as "no conflicts".
 pub(super) fn index_has_conflicts(repo: &Repository) -> bool {
-    let Ok(mut index) = repo.index() else {
-        return git_files(repo, &["ls-files", "--unmerged", "-z"], &[])
-            .is_ok_and(|out| out.status.success() && !out.stdout.is_empty());
-    };
-    let _ = index.read(true);
-    index.has_conflicts()
+    if let Ok(mut index) = repo.index() {
+        if index.read(false).is_ok() {
+            return index.has_conflicts();
+        }
+    }
+    git_files(repo, &["ls-files", "--unmerged", "-z"], &[])
+        .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
 }
 
 /// Whether a git subprocess's stdout/stderr mention a merge conflict.

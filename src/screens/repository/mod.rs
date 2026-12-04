@@ -1032,6 +1032,38 @@ mod tests {
         })
     }
 
+    #[test]
+    fn stale_remote_delete_cannot_fall_back_to_another_remote() {
+        use overlays::delete_branch;
+        let (temp, _) = test_screen();
+        let repo = git2::Repository::open(&temp.path).unwrap();
+        let (origin, _) = test_support::init_bare_test_repo("old_selection_origin");
+        let (fork, server) = test_support::init_bare_test_repo("old_selection_fork");
+        test_support::add_remote(&repo, "origin", origin.path_str());
+        test_support::add_remote(&repo, "fork", fork.path_str());
+        test_support::push_refspec(&repo, "origin", "HEAD:refs/heads/topic");
+        test_support::push_refspec(&repo, "fork", "HEAD:refs/heads/origin/topic");
+        let dialog = delete_branch::dialog(delete_branch::State {
+            branch_name: "topic".into(),
+            is_remote: true,
+            has_remote: false,
+            remote_name: Some("origin".into()),
+            remote_ref: Some("origin/topic".into()),
+        });
+        repo.find_reference("refs/remotes/origin/topic")
+            .unwrap()
+            .delete()
+            .unwrap();
+        let mut service = crate::services::git::GitService::open(temp.path_str()).unwrap();
+        assert!(service
+            .delete_branch(&delete_branch::branch_ref(&dialog).unwrap(), true, true)
+            .is_err());
+        assert_eq!(
+            server.refname_to_id("refs/heads/origin/topic").unwrap(),
+            repo.head().unwrap().target().unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn sidebar_clicks_follow_the_selected_ref_when_names_overlap() {
         use iced::futures::StreamExt;

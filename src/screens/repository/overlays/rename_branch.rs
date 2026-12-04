@@ -106,8 +106,8 @@ pub(crate) fn old_ref(dialog: &Dialog) -> Option<String> {
         dialog
             .data_value(DATA_REMOTE_REF)
             .filter(|remote_ref| !remote_ref.is_empty())
-            .unwrap_or(&old_name)
-            .to_string(),
+            .map(|name| format!("refs/remotes/{name}"))
+            .unwrap_or(old_name),
     )
 }
 

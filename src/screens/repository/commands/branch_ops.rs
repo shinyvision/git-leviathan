@@ -204,7 +204,9 @@ pub(in crate::screens::repository) fn delete_branch_direct(
     remote_ref: Option<String>,
 ) -> Task<Message> {
     let branch_ref = if is_remote {
-        remote_ref.unwrap_or_else(|| branch_name.clone())
+        remote_ref
+            .map(|name| format!("refs/remotes/{name}"))
+            .unwrap_or_else(|| branch_name.clone())
     } else {
         branch_name.clone()
     };

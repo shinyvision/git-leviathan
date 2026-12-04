@@ -154,7 +154,7 @@ pub(super) fn load_working_tree_diff(
                         )
                     })
             });
-    let diff = if filtered || super::helpers::sparse_checkout(repo) {
+    let diff = if filtered || super::helpers::requires_native_diff(repo) {
         native_file_diff(repo, &old_path, file_path, is_staged)?
     } else {
         let mut opts = git2::DiffOptions::new();
