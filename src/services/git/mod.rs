@@ -852,6 +852,67 @@ mod tests {
     }
 
     #[test]
+    fn renaming_a_narrowly_fetched_branch_keeps_its_tracking_ref_and_fetch_configuration() {
+        for alias in ["review", "pinned"] {
+            let (temp, repo) = init_test_repo("narrow_fetch_rename");
+            let (remote, bare) = init_bare_test_repo("narrow_fetch_bare");
+            add_remote(&repo, "origin", remote.path_str());
+            let mut config = repo.config().unwrap();
+            let tracking = format!("refs/remotes/origin/{alias}");
+            config
+                .set_str(
+                    "remote.origin.fetch",
+                    &format!("+refs/heads/review:{tracking}"),
+                )
+                .unwrap();
+            let other = "+refs/heads/more:refs/remotes/origin/more";
+            let git = |args: &[&str]| {
+                let out =
+                    super::process::spawn_git_command(temp.path_str(), args, "fixture").unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+            };
+            git(&["config", "--add", "remote.origin.fetch", other]);
+            push_refspec(&repo, "origin", "HEAD:refs/heads/review");
+            push_refspec(&repo, "origin", "HEAD:refs/heads/more");
+            git(&["fetch", "origin"]);
+            git(&["branch", "--set-upstream-to", &format!("origin/{alias}")]);
+            let mut service = GitService::open(temp.path_str()).unwrap();
+            service
+                .rename_branch(&tracking, "new-review", true)
+                .unwrap();
+            let dst = if alias == "review" {
+                "refs/remotes/origin/new-review"
+            } else {
+                &tracking
+            };
+            assert_eq!(
+                git(&["config", "--get-all", "remote.origin.fetch"]),
+                format!("+refs/heads/new-review:{dst}\n{other}")
+            );
+            assert_eq!(
+                git(&["rev-parse", "--symbolic-full-name", "@{upstream}"]),
+                dst
+            );
+            assert!(bare.find_reference("refs/heads/review").is_err());
+            assert!(bare.find_reference("refs/heads/new-review").is_ok());
+            git(&["fetch", "origin"]);
+            git(&["pull", "--ff-only"]);
+            let current = git(&["branch", "--show-current"]);
+            git(&["branch", "--track", "also-tracks", dst]);
+            let linked = tempfile::tempdir().unwrap();
+            let other = linked.path().join("other");
+            git(&["worktree", "add", other.to_str().unwrap(), "also-tracks"]);
+            service.checkout_remote_branch(dst).unwrap();
+            assert_eq!(git(&["branch", "--show-current"]), current);
+        }
+    }
+
+    #[test]
     fn deleting_a_custom_tracking_ref_deletes_only_its_mapped_remote_branch() {
         let (temp, repo) = init_test_repo("mapped_remote_delete");
         let (remote, bare) = init_bare_test_repo("mapped_remote_bare");

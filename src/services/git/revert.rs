@@ -96,6 +96,12 @@ fn revert_in_place(
     let baseline = super::sequencer::InPlaceBaseline::capture(service)?;
     let output = spawn_git_command(repo_dir, &["revert", "--no-commit", commit_hash], "revert")?;
     if output.status.success() {
+        // A successful --no-commit revert can leave REVERT_HEAD in place.
+        // Keep the baseline for the same Continue/Skip/Abort actions as a
+        // resolved conflict, including when the repository is reopened.
+        if service.repo.path().join("REVERT_HEAD").exists() {
+            baseline.pause(service, "revert")?;
+        }
         return Ok(RevertStatus::Applied);
     }
 
@@ -196,6 +202,50 @@ mod tests {
             fs::read_to_string(temp.path.join("staged.txt")).unwrap(),
             "staged\n"
         );
+    }
+
+    #[test]
+    fn finishing_a_clean_in_place_revert_keeps_independent_drafts_and_head() {
+        use super::super::SequencerAction;
+        for action in [
+            SequencerAction::Abort,
+            SequencerAction::Skip,
+            SequencerAction::Continue,
+        ] {
+            let (temp, repo) = init_test_repo("in_place_revert_with_draft");
+            configure_test_signature(&repo);
+            write_file(&temp.path, "tracked.txt", "feature\n");
+            let head = commit_all(&repo, "feature");
+            let mut service = GitService::open(temp.path_str()).unwrap();
+            write_file(&temp.path, "draft", "staged");
+            service.stage_file("draft").unwrap();
+            write_file(&temp.path, "draft", "worktree");
+            assert!(matches!(
+                revert_commit(&mut service, &head.to_string(), false).unwrap(),
+                RevertStatus::Applied
+            ));
+            drop(service);
+            let mut service = GitService::open(temp.path_str()).unwrap();
+            service
+                .resume_sequencer(crate::core::WorkingTreeOperation::Revert, action)
+                .unwrap();
+            assert_eq!(repo.state(), git2::RepositoryState::Clean);
+            assert_eq!(repo.head().unwrap().target(), Some(head));
+            let out =
+                spawn_git_command(temp.path_str(), &["show", ":draft"], "staged draft").unwrap();
+            assert_eq!(out.stdout, b"staged");
+            assert_eq!(fs::read(temp.path.join("draft")).unwrap(), b"worktree");
+            let expected = if action == SequencerAction::Continue {
+                "base\n"
+            } else {
+                "feature\n"
+            };
+            assert_eq!(
+                fs::read_to_string(temp.path.join("tracked.txt")).unwrap(),
+                expected
+            );
+            assert!(super::super::stashes::load_stashes(&service).is_empty());
+        }
     }
 
     #[test]

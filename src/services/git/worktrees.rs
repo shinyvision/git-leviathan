@@ -277,9 +277,19 @@ pub(super) fn add_worktree(
 ///   before pruning. The branch reference the worktree pointed at is
 ///   left in place.
 pub(super) fn remove_worktree(service: &GitService, path: &Path) -> Result<(), GitError> {
-    let canonical = path
-        .canonicalize()
-        .map_err(|e| GitError::Other(format!("canonicalize '{}': {e}", path.display())))?;
+    let (canonical, missing) = match path.canonicalize() {
+        Ok(path) => (path, false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+            std::path::absolute(path).map_err(|e| GitError::Other(e.to_string()))?,
+            true,
+        ),
+        Err(e) => {
+            return Err(GitError::Other(format!(
+                "canonicalize '{}': {e}",
+                path.display()
+            )))
+        }
+    };
 
     if primary_repository_path(&service.repo)? == canonical {
         return Ok(());
@@ -298,7 +308,12 @@ pub(super) fn remove_worktree(service: &GitService, path: &Path) -> Result<(), G
             .repo
             .find_worktree(name)
             .map_err(|e| wrap_git2_error(&format!("find worktree '{name}'"), e))?;
-        if wt.path().canonicalize().ok().as_deref() == Some(canonical.as_path()) {
+        let matches = if missing {
+            wt.path() == canonical
+        } else {
+            wt.path().canonicalize().ok().as_deref() == Some(canonical.as_path())
+        };
+        if matches {
             found_name = Some(name.to_string());
             break;
         }
@@ -314,6 +329,16 @@ pub(super) fn remove_worktree(service: &GitService, path: &Path) -> Result<(), G
     let lock_status = wt
         .is_locked()
         .map_err(|e| wrap_git2_error(&format!("check lock status for worktree '{name}'"), e))?;
+    if missing
+        && (matches!(lock_status, git2::WorktreeLockStatus::Locked(_))
+            || !wt
+                .is_prunable(None)
+                .map_err(|e| wrap_git2_error("check prunable worktree", e))?)
+    {
+        return Err(GitError::Other(format!(
+            "worktree '{name}' is unavailable and its registration is reserved"
+        )));
+    }
     let repo_dir = command_dir(&service.repo)?;
     let target = canonical
         .to_str()
@@ -690,6 +715,33 @@ mod tests {
 
         let result = add_worktree(&service, &wt_path, Some("feature-y"), "HEAD");
         assert!(result.is_err(), "add should reject non-empty target");
+    }
+
+    #[test]
+    fn remove_missing_worktree_prunes_only_the_selected_unlocked_registration() {
+        let (temp, repo) = init_test_repo("prune_one_worktree");
+        let primary = repo.head().unwrap().shorthand().unwrap().to_owned();
+        let service = GitService::open(temp.path_str()).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        for name in ["gone", "reserved"] {
+            let path = root.path().join(name);
+            add_worktree(&service, &path, Some(name), &primary).unwrap();
+            if name == "reserved" {
+                repo.find_worktree(name)
+                    .unwrap()
+                    .lock(Some("offline drive"))
+                    .unwrap();
+            }
+            std::fs::remove_dir_all(path).unwrap();
+        }
+        remove_worktree(&service, &root.path().join("gone")).unwrap();
+        assert!(remove_worktree(&service, &root.path().join("reserved")).is_err());
+        assert!(repo.find_worktree("gone").is_err());
+        assert!(repo.find_branch("gone", git2::BranchType::Local).is_ok());
+        assert!(matches!(
+            repo.find_worktree("reserved").unwrap().is_locked().unwrap(),
+            git2::WorktreeLockStatus::Locked(_)
+        ));
     }
 
     #[test]

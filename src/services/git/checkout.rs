@@ -497,6 +497,7 @@ fn local_tracking_name_for(
     service: &GitService,
     remote_ref: &str,
 ) -> Result<Option<String>, GitError> {
+    let mut matching = Vec::new();
     let branches = service
         .repo
         .branches(Some(BranchType::Local))
@@ -518,11 +519,28 @@ fn local_tracking_name_for(
             continue;
         }
         if let Ok(Some(local_name)) = branch.name() {
-            return Ok(Some(local_name.to_string()));
+            if branch.is_head() {
+                return Ok(Some(local_name.to_owned()));
+            }
+            matching.push(local_name.to_owned());
         }
     }
 
-    Ok(None)
+    if matching.len() > 1 {
+        let worktrees = super::worktrees::list_worktrees(service)?;
+        matching.retain(|name| !worktrees.iter().any(|wt| &wt.branch_name == name));
+        if matching.len() > 1 {
+            return Err(GitError::Other(format!(
+                "multiple local branches track '{remote_ref}': {}. Select a local branch to check out.", matching.join(", ")
+            )));
+        }
+        if matching.is_empty() {
+            return Err(GitError::Other(format!(
+                "all local branches tracking '{remote_ref}' are checked out in other worktrees"
+            )));
+        }
+    }
+    Ok(matching.pop())
 }
 
 /// Create the new remote head and remove the old one in one push. Both
@@ -546,9 +564,11 @@ fn rename_remote_branch(
     if old_ref == new_ref {
         return Ok(());
     }
+    let fetch_updates = renamed_fetch_specs(service, &remote_name, &old_ref, &new_ref)?;
+    let repo_dir = command_dir(&service.repo)?;
     let tracking_locals = local_branches_tracking(service, &tracking_ref)?;
     let output = spawn_git_command_with_timeout(
-        &command_dir(&service.repo)?,
+        &repo_dir,
         &[
             "push",
             "--atomic",
@@ -568,6 +588,45 @@ fn rename_remote_branch(
             process_output_detail(&output)
         )));
     }
+    for update in fetch_updates {
+        // Replace the exact configured value; keep unrelated mappings and
+        // their order, including branches added to a single-branch clone.
+        let output = spawn_git_command(
+            &repo_dir,
+            &[
+                "config",
+                "--local",
+                "--fixed-value",
+                "--replace-all",
+                &format!("remote.{remote_name}.fetch"),
+                &update.replacement,
+                &update.original,
+            ],
+            "update renamed branch fetch mapping",
+        )?;
+        if !output.status.success() {
+            return Err(GitError::Other(format!(
+                "remote branch renamed but its fetch mapping could not be updated: {}",
+                process_output_detail(&output)
+            )));
+        }
+        if let Some(destination) = update.tracking_ref {
+            // The push had only the old mapping available. Publish the
+            // confirmed tip when it did not create its new tracking ref.
+            match service.repo.find_reference(&destination) {
+                Ok(_) => (),
+                Err(e) if e.code() == git2::ErrorCode::NotFound => {
+                    service
+                        .repo
+                        .reference(&destination, tip, false, "remote rename")
+                        .map_err(|e| {
+                            wrap_git2_error("remote renamed but could not create tracking ref", e)
+                        })?;
+                }
+                Err(e) => return Err(wrap_git2_error("inspect renamed tracking ref", e)),
+            }
+        }
+    }
     let mut config = service
         .repo
         .config()
@@ -580,6 +639,58 @@ fn rename_remote_branch(
             })?;
     }
     Ok(())
+}
+
+struct FetchSpecUpdate {
+    original: String,
+    replacement: String,
+    tracking_ref: Option<String>,
+}
+
+/// Single-branch clones fetch an exact source. Move that source along
+/// with its branch and preserve a deliberately different local alias.
+fn renamed_fetch_specs(
+    service: &GitService,
+    remote_name: &str,
+    old_ref: &str,
+    new_ref: &str,
+) -> Result<Vec<FetchSpecUpdate>, GitError> {
+    let remote = service
+        .repo
+        .find_remote(remote_name)
+        .map_err(|e| wrap_git2_error("read remote fetch mappings", e))?;
+    let old_name = old_ref.strip_prefix("refs/heads/").unwrap_or(old_ref);
+    let new_name = new_ref.strip_prefix("refs/heads/").unwrap_or(new_ref);
+    let conventional = format!("refs/remotes/{remote_name}/{old_name}");
+    let mut updates = Vec::new();
+    for spec in remote
+        .refspecs()
+        .filter(|s| s.direction() == git2::Direction::Fetch && s.src() == Some(old_ref))
+    {
+        let old = spec
+            .str()
+            .ok_or_else(|| GitError::Other("fetch mapping is not UTF-8".into()))?;
+        let mut new = format!("{}{new_ref}", if spec.is_force() { "+" } else { "" });
+        let mut tracking = None;
+        if let Some(dst) = spec.dst().filter(|d| !d.is_empty()) {
+            let dst = if dst == conventional {
+                format!("refs/remotes/{remote_name}/{new_name}")
+            } else {
+                dst.to_owned()
+            };
+            new.push(':');
+            new.push_str(&dst);
+            if dst.starts_with("refs/remotes/") {
+                tracking = Some(dst);
+            }
+        }
+        updates.push(FetchSpecUpdate {
+            original: old.to_owned(),
+            replacement: new,
+            tracking_ref: tracking,
+        });
+    }
+    Ok(updates)
 }
 
 fn local_branches_tracking(
