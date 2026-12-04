@@ -296,7 +296,11 @@ fn url_id(url: &str) -> String {
     format!("{:x}", Sha256::digest(url.as_bytes()))
 }
 
-fn remote_urls(service: &GitService, remote: &str, push: bool) -> Result<Vec<String>, GitError> {
+pub(super) fn remote_urls(
+    service: &GitService,
+    remote: &str,
+    push: bool,
+) -> Result<Vec<String>, GitError> {
     if remote == "." {
         return Ok(vec![".".into()]);
     }

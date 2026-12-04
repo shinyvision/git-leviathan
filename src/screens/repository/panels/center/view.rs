@@ -712,24 +712,31 @@ pub fn commit_context_menu(
             }
             if !current_branch.is_empty() && !is_head_commit {
                 use crate::widgets::context_menu::context_menu_item_with_hover;
+                let source = crate::services::ResetSource {
+                    branch: current_branch.to_owned(),
+                    head: head_hash.map(str::to_owned),
+                };
                 let enter_hash = commit_hash.clone();
                 let exit_hash = commit_hash.clone();
                 items.push(context_menu_item_with_hover(
                     format!("Reset {} to this commit  ›", current_branch),
                     Some(Message::repo(RepositoryMessage::Center(
                         CenterAction::ResetSubmenuRequested {
+                            source: source.clone(),
                             commit_idx,
                             commit_hash: commit_hash.clone(),
                         },
                     ))),
                     Some(Message::repo(RepositoryMessage::Center(
                         CenterAction::ResetParentHoverChanged {
+                            source: source.clone(),
                             commit_hash: enter_hash,
                             hovered: true,
                         },
                     ))),
                     Some(Message::repo(RepositoryMessage::Center(
                         CenterAction::ResetParentHoverChanged {
+                            source: source.clone(),
                             commit_hash: exit_hash,
                             hovered: false,
                         },
@@ -800,6 +807,7 @@ pub fn reset_submenu(
             "Soft - keep all changes",
             Some(Message::repo(RepositoryMessage::Center(
                 CenterAction::ResetToCommitRequested {
+                    source: Some(state.source.clone()),
                     commit_hash,
                     mode: ResetMode::Soft,
                 },
@@ -809,6 +817,7 @@ pub fn reset_submenu(
             "Mixed - keep working copy but reset index",
             Some(Message::repo(RepositoryMessage::Center(
                 CenterAction::ResetToCommitRequested {
+                    source: Some(state.source.clone()),
                     commit_hash: hash_mixed,
                     mode: ResetMode::Mixed,
                 },
@@ -818,6 +827,7 @@ pub fn reset_submenu(
             "Hard - discard all changes",
             Some(Message::repo(RepositoryMessage::Center(
                 CenterAction::ResetToCommitRequested {
+                    source: Some(state.source.clone()),
                     commit_hash: hash_hard,
                     mode: ResetMode::Hard,
                 },

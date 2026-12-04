@@ -271,8 +271,17 @@ pub(super) fn add_worktree(
         Err(e) if e.code() == git2::ErrorCode::NotFound && new_branch_name.is_some() => true,
         Err(e) => return Err(wrap_git2_error(&format!("find ref for '{branch}'"), e)),
     };
-    // The app runs and reports post-checkout below. Point Git's hook search
-    // at a regular file for this invocation so the hook only runs once.
+    if create && !git2::Branch::name_is_valid(branch).unwrap_or(false) {
+        return Err(GitError::InvalidBranchName(branch.into()));
+    }
+    let upstream = reference
+        .as_ref()
+        .and_then(|r| r.name())
+        .and_then(|name| name.strip_prefix("refs/remotes/"))
+        .filter(|_| create)
+        .map(|remote| super::checkout::prepare_tracking_config(service, branch, remote))
+        .transpose()?;
+    // Run post-checkout once, after the new branch and tracking settings are ready.
     let mut hooks_config = std::ffi::OsString::from("core.hooksPath=");
     hooks_config.push(primary.path().join("HEAD"));
     let mut command = std::process::Command::new("git");
@@ -283,7 +292,7 @@ pub(super) fn add_worktree(
         .args(["worktree", "add"]);
     if create {
         command
-            .args(["-b", branch, "--"])
+            .args(["--detach", "--"])
             .arg(path)
             .arg(commit.id().to_string());
     } else {
@@ -294,19 +303,28 @@ pub(super) fn add_worktree(
         return Err(GitError::Other(process_output_detail(&output)));
     }
 
-    if let Some(upstream) = reference
-        .as_ref()
-        .and_then(|r| r.name())
-        .and_then(|name| name.strip_prefix("refs/remotes/"))
-        .filter(|_| create)
-    {
-        let mut branch = service
-            .repo
-            .find_branch(branch, git2::BranchType::Local)
-            .map_err(|e| wrap_git2_error("find new worktree branch", e))?;
-        branch
-            .set_upstream(Some(upstream))
-            .map_err(|e| wrap_git2_error("set worktree upstream", e))?;
+    if create {
+        // Git's worktree add -b creates the ref even if the directory cannot
+        // be populated. Attach it only after the detached checkout succeeds.
+        let attach = || {
+            let added = GitService::open(
+                path.to_str()
+                    .ok_or_else(|| GitError::Other("invalid worktree path".into()))?,
+            )
+            .map_err(|e| wrap_git2_error("open new worktree", e))?;
+            super::checkout::checkout_tip(&added, branch, None, commit.id(), "create worktree")
+        };
+        if let Err(failure) = attach() {
+            if let Err(cleanup) = remove_worktree(service, path) {
+                return Err(GitError::Other(format!(
+                    "{failure}. Could not remove new detached worktree: {cleanup}"
+                )));
+            }
+            return Err(failure);
+        }
+    }
+    if let Some(upstream) = upstream {
+        upstream.publish()?;
     }
 
     // `git worktree add` runs post-checkout in the new worktree, coming from
@@ -813,6 +831,29 @@ mod tests {
             .expect("add should create missing parent chain");
 
         assert!(wt_path.exists(), "worktree dir created");
+    }
+
+    #[test]
+    fn tracking_worktree_creation_with_a_busy_config_can_retry_at_the_same_path() {
+        let (temp, repo) = init_test_repo("retry_tracking_worktree");
+        let service = GitService::open(temp.path_str()).unwrap();
+        let worktrees = tempfile::tempdir().unwrap();
+        let path = worktrees.path().join("linked");
+        repo.remote("origin", temp.path_str()).unwrap();
+        crate::services::test_support::create_remote_tracking_branch(&repo, "origin/topic");
+        let add = || add_worktree(&service, &path, Some("review"), "refs/remotes/origin/topic");
+        let lock = repo.path().join("config.lock");
+        std::fs::write(&lock, "busy").unwrap();
+        assert!(add().is_err());
+        assert!(!path.exists());
+        assert!(repo.find_reference("refs/heads/review").is_err());
+        std::fs::remove_file(lock).unwrap();
+        add().unwrap();
+        let mut peer = GitService::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(peer.current_branch_name().as_deref(), Some("review"));
+        crate::services::test_support::create_remote_tracking_branch(&repo, "origin/another");
+        peer.checkout_remote_branch("origin/another").unwrap();
+        assert_eq!(peer.current_branch_name().as_deref(), Some("another"));
     }
 
     #[test]

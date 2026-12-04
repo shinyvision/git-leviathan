@@ -112,6 +112,7 @@ impl BranchPopoutController {
     pub(in crate::screens::repository) fn open_reset_submenu(
         &mut self,
         commit_hash: String,
+        source: crate::services::ResetSource,
         fallback_position: Point,
     ) {
         let position = self
@@ -120,6 +121,7 @@ impl BranchPopoutController {
             .map(|state| state.position)
             .unwrap_or(fallback_position);
         self.reset_submenu = Some(ResetSubmenuState {
+            source,
             commit_hash,
             position,
         });

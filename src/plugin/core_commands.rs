@@ -951,6 +951,7 @@ fn reset_branch(args: &Value) -> Result<CoreCommandAction, String> {
     };
     Ok(repository(RepositoryMessage::Center(
         CenterAction::ResetToCommitRequested {
+            source: None,
             commit_hash: required_string_arg(args, "hash")?,
             mode,
         },

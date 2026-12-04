@@ -339,6 +339,7 @@ pub(in crate::screens::repository) fn update(
             )
         }
         CenterAction::ResetSubmenuRequested {
+            source,
             commit_idx: _,
             commit_hash,
         } => {
@@ -348,16 +349,18 @@ pub(in crate::screens::repository) fn update(
             let position = ctx.input.last_pointer_position.unwrap_or(Point::ORIGIN);
             ctx.data
                 .branch_popout
-                .open_reset_submenu(commit_hash, position);
+                .open_reset_submenu(commit_hash, source, position);
             Task::none()
         }
         CenterAction::ResetParentHoverChanged {
+            source,
             commit_hash,
             hovered,
         } => {
             let tab_id = ctx.tab_id;
             let tracker = ctx.data.branch_popout.reset_hover_mut();
             tracker.commit_hash = commit_hash;
+            tracker.source = source;
             tracker.parent_hovered = hovered;
             if hovered {
                 tracker.open_gen = tracker.open_gen.wrapping_add(1);
@@ -407,7 +410,10 @@ pub(in crate::screens::repository) fn update(
             {
                 let hash = tracker.commit_hash.clone();
                 let position = ctx.input.last_pointer_position.unwrap_or(Point::ORIGIN);
-                ctx.data.branch_popout.open_reset_submenu(hash, position);
+                let source = tracker.source.clone();
+                ctx.data
+                    .branch_popout
+                    .open_reset_submenu(hash, source, position);
             }
             Task::none()
         }
@@ -418,7 +424,11 @@ pub(in crate::screens::repository) fn update(
             }
             Task::none()
         }
-        CenterAction::ResetToCommitRequested { commit_hash, mode } => {
+        CenterAction::ResetToCommitRequested {
+            commit_hash,
+            mode,
+            source,
+        } => {
             ctx.data.branch_popout.close_context_menu();
             let Some(operation_id) = ctx.data.operations.begin_write() else {
                 return Task::none();
@@ -428,7 +438,7 @@ pub(in crate::screens::repository) fn update(
             let tab_id = ctx.tab_id;
             Task::perform(
                 git_write_work(move || {
-                    repo.reset_current_branch_to_commit(&commit_hash, mode)
+                    repo.reset_current_branch_to_commit(&commit_hash, mode, source.as_ref())
                         .map(|s| presenter.project_loaded(s))
                 }),
                 move |result| {

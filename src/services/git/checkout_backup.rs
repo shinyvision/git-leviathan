@@ -16,64 +16,58 @@ pub(super) fn with_backup(
     repo: &git2::Repository,
     old: &str,
     new: &str,
+    recurse: bool,
     update: impl FnOnce() -> Result<(), GitError>,
     finish: impl FnOnce() -> Result<(), GitError>,
 ) -> Result<(), GitError> {
     let dir = command_dir(repo)?;
     let workdir = Path::new(&dir);
-    let delta = spawn_git_command(
-        &dir,
-        &[
-            "diff-tree",
-            "-r",
-            "--raw",
-            "--no-commit-id",
-            "--no-renames",
-            "--ignore-submodules=none",
-            "-z",
-            old,
-            new,
-            "--",
-        ],
-        "list checkout paths",
-    )?;
-    if !delta.status.success() {
-        return Err(GitError::Other(process_output_detail(&delta)));
-    }
-    // When a parent doesn't exist yet (or is a file or symlink), the
-    // checkout can replace that whole entry with a directory.
     let mut roots = BTreeMap::new();
-    let mut fields = delta.stdout.split(|b| *b == 0);
-    while let Some(header) = fields.next().filter(|h| !h.is_empty()) {
-        let path = fields
-            .next()
-            .filter(|p| !p.is_empty())
-            .ok_or_else(|| GitError::Other("incomplete checkout path list".into()))?;
-        let relative = super::paths::native(&super::paths::from_bytes(path));
-        let mut root = PathBuf::new();
-        for part in relative.components() {
-            root.push(part);
-            match fs::symlink_metadata(workdir.join(&root)) {
-                Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => break,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                Err(e) => return Err(io_error(e)),
+    collect_checkout_paths(&dir, old, new, recurse, &mut roots)?;
+    let index = std::env::var_os("GIT_INDEX_FILE")
+        .map(|p| workdir.join(p))
+        .unwrap_or_else(|| repo.path().join("index"));
+    let old_index = match fs::read(&index) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io_error(e)),
+    };
+    with_saved_files(workdir, roots, || {
+        update().and_then(|_| {
+            let published = fs::File::open(&index);
+            let Err(failure) = finish() else {
+                return Ok(());
+            };
+            // Keep a handle to the index read-tree published. A different Git
+            // process may stage changes while the ref transaction finishes.
+            if let Err(error) = restore_index(&index, published, old_index.as_deref()) {
+                let recovery = old_index
+                    .as_ref()
+                    .map(|bytes| -> io::Result<PathBuf> {
+                        use std::io::Write;
+                        let mut file = tempfile::Builder::new()
+                            .prefix("checkout-index-")
+                            .tempfile_in(repo.path())?;
+                        file.write_all(bytes)?;
+                        Ok(file.keep()?.1)
+                    })
+                    .transpose()
+                    .map_err(io_error)?;
+                return Err(GitError::Other(format!(
+                    "{failure}. Could not restore index: {error}. Prior index: {}",
+                    recovery.map_or_else(|| "absent".into(), |path| path.display().to_string())
+                )));
             }
-        }
-        let mut modes = header
-            .strip_prefix(b":")
-            .unwrap_or(header)
-            .split(|b| *b == b' ');
-        // Non-recursive checkout leaves a populated submodule's contents
-        // alone when its gitlink moves, appears or disappears.
-        let gitlink_only = [modes.next(), modes.next()]
-            .iter()
-            .all(|mode| matches!(mode, Some(b"160000" | b"000000")));
-        roots
-            .entry(root)
-            .and_modify(|only| *only &= gitlink_only)
-            .or_insert(gitlink_only);
-    }
+            Err(failure)
+        })
+    })
+}
+
+fn with_saved_files(
+    workdir: &Path,
+    roots: BTreeMap<PathBuf, bool>,
+    update: impl FnOnce() -> Result<(), GitError>,
+) -> Result<(), GitError> {
     let scratch = tempfile::Builder::new()
         .prefix(".git-leviathan-checkout-")
         .tempdir_in(workdir)
@@ -81,15 +75,11 @@ pub(super) fn with_backup(
     fs::write(scratch.path().join(".gitignore"), "*\n").map_err(io_error)?;
     let mut originals = Vec::new();
     let mut copied_roots = std::collections::BTreeSet::new();
-    for (relative, gitlink_only) in roots {
-        if relative
-            .ancestors()
-            .skip(1)
-            .any(|p| copied_roots.contains(p))
-        {
+    for (path, gitlink_only) in roots {
+        if path.ancestors().skip(1).any(|p| copied_roots.contains(p)) {
             continue;
         }
-        let path = workdir.join(&relative);
+        copied_roots.insert(path.clone());
         let saved = scratch.path().join(originals.len().to_string());
         match fs::symlink_metadata(&path) {
             Ok(m)
@@ -106,44 +96,235 @@ pub(super) fn with_backup(
             Err(e) if e.kind() == io::ErrorKind::NotFound => originals.push((path, None)),
             Err(e) => return Err(io_error(e)),
         }
-        copied_roots.insert(relative);
     }
-    let index = std::env::var_os("GIT_INDEX_FILE")
-        .map(|p| workdir.join(p))
-        .unwrap_or_else(|| repo.path().join("index"));
-    let old_index = match fs::read(&index) {
-        Ok(bytes) => Some(bytes),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(io_error(e)),
-    };
-    let result = update().and_then(|_| {
-        let published = fs::File::open(&index);
-        let Err(failure) = finish() else {
-            return Ok(());
-        };
-        // Keep a handle to the index read-tree published. A different Git
-        // process may stage changes while the ref transaction finishes.
-        if let Err(error) = restore_index(&index, published, old_index.as_deref()) {
-            let recovery = old_index
-                .as_ref()
-                .map(|bytes| -> io::Result<PathBuf> {
-                    use std::io::Write;
-                    let mut file = tempfile::Builder::new()
-                        .prefix("checkout-index-")
-                        .tempfile_in(repo.path())?;
-                    file.write_all(bytes)?;
-                    Ok(file.keep()?.1)
-                })
-                .transpose()
-                .map_err(io_error)?;
-            return Err(GitError::Other(format!(
-                "{failure}. Could not restore index: {error}. Prior index: {}",
-                recovery.map_or_else(|| "absent".into(), |path| path.display().to_string())
-            )));
-        }
-        Err(failure)
-    });
+    let result = update();
     super::working_tree::finish_saved_paths(workdir, scratch, originals, result)
+}
+
+pub(super) fn with_hard_reset_backup(
+    repo: &git2::Repository,
+    target: &str,
+    update: impl FnOnce() -> Result<(), GitError>,
+) -> Result<(), GitError> {
+    let dir = command_dir(repo)?;
+    let workdir = Path::new(&dir);
+    let recurse = recurses_submodules(&dir)?;
+    let mut roots = BTreeMap::new();
+    if let Some(old) = repo.head().ok().and_then(|r| r.target()) {
+        collect_checkout_paths(&dir, &old.to_string(), target, recurse, &mut roots)?;
+    }
+    // A hard reset can overwrite drafts even when both commits have the same tree.
+    let dirty = spawn_git_command(
+        &dir,
+        &[
+            "diff-index",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+            target,
+            "--",
+        ],
+        "list reset paths",
+    )?;
+    let tracked = spawn_git_command(&dir, &["ls-files", "-v", "-z"], "inspect reset index")?;
+    if !tracked.status.success() {
+        return Err(GitError::Other(process_output_detail(&tracked)));
+    }
+    let dirty_paths = dirty
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|bytes| !bytes.is_empty());
+    let hidden = tracked
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|bytes| {
+            bytes.len() > 2
+                && (!dirty.status.success() || bytes[0].is_ascii_lowercase() || bytes[0] == b'S')
+        })
+        .map(|bytes| &bytes[2..]);
+    for bytes in dirty_paths.chain(hidden) {
+        let path = checkout_root(
+            workdir,
+            &super::paths::native(&super::paths::from_bytes(bytes)),
+        )?;
+        if path.is_dir() && !path.is_symlink() && path.join(".git").exists() {
+            if !recurse {
+                continue;
+            }
+            if let Ok(child) = git2::Repository::open(&path) {
+                collect_worktree_metadata(&child, true, &mut roots)?;
+            }
+        }
+        roots.insert(path, false);
+    }
+    with_saved_files(workdir, roots, update)
+}
+
+pub(super) fn recurses_submodules(dir: &str) -> Result<bool, GitError> {
+    let config = spawn_git_command(
+        dir,
+        &[
+            "config",
+            "--type=bool",
+            "--default=false",
+            "--get",
+            "submodule.recurse",
+        ],
+        "read submodule checkout configuration",
+    )?;
+    if !config.status.success() {
+        return Err(GitError::Other(process_output_detail(&config)));
+    }
+    Ok(config.stdout.starts_with(b"true"))
+}
+
+fn checkout_root(workdir: &Path, relative: &Path) -> Result<PathBuf, GitError> {
+    let mut root = workdir.to_path_buf();
+    for part in relative.components() {
+        root.push(part);
+        match fs::symlink_metadata(&root) {
+            Ok(m) if m.is_dir() => (),
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(io_error(e)),
+        }
+    }
+    Ok(root)
+}
+
+fn collect_worktree_metadata(
+    repo: &git2::Repository,
+    nested: bool,
+    roots: &mut BTreeMap<PathBuf, bool>,
+) -> Result<(), GitError> {
+    for file in ["HEAD", "index", "config", "config.worktree", "logs/HEAD"] {
+        roots.insert(repo.path().join(file), false);
+    }
+    if nested {
+        let dir = command_dir(repo)?;
+        let entries = spawn_git_command(
+            &dir,
+            &["ls-files", "--stage", "-z"],
+            "inspect nested submodules",
+        )?;
+        if !entries.status.success() {
+            return Err(GitError::Other(process_output_detail(&entries)));
+        }
+        for entry in entries
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|e| e.starts_with(b"160000 "))
+        {
+            let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+                continue;
+            };
+            let relative = super::paths::native(&super::paths::from_bytes(&entry[tab + 1..]));
+            let path = Path::new(&dir).join(&relative);
+            if checkout_root(Path::new(&dir), &relative)? == path
+                && !path.is_symlink()
+                && path.join(".git").exists()
+            {
+                let child = git2::Repository::open(path)
+                    .map_err(|e| super::helpers::wrap_git2_error("open nested submodule", e))?;
+                collect_worktree_metadata(&child, true, roots)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_checkout_paths(
+    dir: &str,
+    old: &str,
+    new: &str,
+    recurse: bool,
+    roots: &mut BTreeMap<PathBuf, bool>,
+) -> Result<(), GitError> {
+    let workdir = Path::new(dir);
+    let delta = spawn_git_command(
+        dir,
+        &[
+            "diff-tree",
+            "-r",
+            "--raw",
+            "--no-commit-id",
+            "--no-renames",
+            "--no-abbrev",
+            "--ignore-submodules=none",
+            "-z",
+            old,
+            new,
+            "--",
+        ],
+        "list checkout paths",
+    )?;
+    if !delta.status.success() {
+        return Err(GitError::Other(process_output_detail(&delta)));
+    }
+    // When a parent doesn't exist yet (or is a file or symlink), the
+    // checkout can replace that whole entry with a directory.
+
+    let mut fields = delta.stdout.split(|b| *b == 0);
+    while let Some(header) = fields.next().filter(|h| !h.is_empty()) {
+        let path = fields
+            .next()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| GitError::Other("incomplete checkout path list".into()))?;
+        let relative = super::paths::native(&super::paths::from_bytes(path));
+        let root = checkout_root(workdir, &relative)?;
+        let mut modes = header
+            .strip_prefix(b":")
+            .unwrap_or(header)
+            .split(|b| *b == b' ');
+        let old_mode = modes.next();
+        let new_mode = modes.next();
+        let gitlink_only = [old_mode, new_mode]
+            .iter()
+            .all(|m| matches!(m, Some(b"160000" | b"000000")));
+        if recurse
+            && [old_mode, new_mode].contains(&Some(b"160000".as_slice()))
+            && root == workdir.join(&relative)
+            && fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir())
+            && root.join(".git").exists()
+        {
+            let child = git2::Repository::open(&root)
+                .map_err(|e| super::helpers::wrap_git2_error("open submodule for checkout", e))?;
+            let changing_tip = old_mode == Some(b"160000") && new_mode == Some(b"160000");
+            collect_worktree_metadata(&child, !changing_tip, roots)?;
+            if changing_tip {
+                let child_dir = command_dir(&child)?;
+                let oid = |bytes: Option<&[u8]>| {
+                    bytes
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                        .and_then(|s| git2::Oid::from_str(s).ok())
+                        .ok_or_else(|| {
+                            GitError::Other("incomplete submodule checkout delta".into())
+                        })
+                };
+                let old_child = oid(modes.next())?;
+                let new_child = oid(modes.next())?;
+                // An inactive module need not have the requested objects.
+                // Keep its directory available for rollback and let native
+                // Git decide whether that module participates in the switch.
+                if child.find_commit(old_child).is_ok() && child.find_commit(new_child).is_ok() {
+                    collect_checkout_paths(
+                        &child_dir,
+                        &old_child.to_string(),
+                        &new_child.to_string(),
+                        true,
+                        roots,
+                    )?;
+                    continue;
+                }
+            }
+        }
+        roots
+            .entry(root)
+            .and_modify(|only| *only &= gitlink_only && !recurse)
+            .or_insert(gitlink_only && !recurse);
+    }
+    Ok(())
 }
 
 fn restore_index(
@@ -222,6 +403,75 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn recursive_checkout_preserves_submodule_state_on_filter_failure_and_updates_on_retry() {
+        let (temp, repo) = init_test_repo("recursive_checkout");
+        let (source, child) = init_test_repo("recursive_child");
+        configure_test_signature(&repo);
+        let old = child.head().unwrap().target().unwrap().to_string();
+        write_file(&source.path, "tracked.txt", "updated child");
+        let new = commit_all(&child, "update child").to_string();
+        let git = |dir: &str, args: &[&str]| {
+            let out = spawn_git_command(dir, args, "recursive checkout fixture").unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let dir = temp.path_str();
+        let module = temp.path.join("child");
+        let sub = module.to_str().unwrap();
+        git(
+            dir,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                source.path_str(),
+                "child",
+            ],
+        );
+        git(sub, &["checkout", "--detach", &old]);
+        write_file(&temp.path, ".gitattributes", "z-file filter=fail\n");
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "old child"]);
+        let main = repo.head().unwrap().shorthand().unwrap().to_owned();
+        git(dir, &["switch", "-c", "upgrade"]);
+        git(sub, &["checkout", "--detach", &new]);
+        write_file(&temp.path, "z-file", "new parent file");
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "update child"]);
+        git(dir, &["config", "submodule.recurse", "true"]);
+        git(dir, &["switch", &main]);
+        git(sub, &["switch", "-c", "my-child"]);
+        git(dir, &["config", "filter.fail.required", "true"]);
+        git(dir, &["config", "filter.fail.clean", "cat"]);
+        git(dir, &["config", "filter.fail.smudge", "false"]);
+        let mut service = GitService::open(dir).unwrap();
+        assert!(service.checkout_branch("upgrade").is_err());
+        let child = git2::Repository::open(&module).unwrap();
+        assert_eq!(child.head().unwrap().shorthand(), Some("my-child"));
+        assert_eq!(fs::read(module.join("tracked.txt")).unwrap(), b"base\n");
+        git(dir, &["config", "filter.fail.smudge", "cat"]);
+        service.checkout_branch("upgrade").unwrap();
+        assert_eq!(child.head().unwrap().target().unwrap().to_string(), new);
+        assert!(!service.workdir_has_changes().unwrap());
+        let target = service.head_hash().unwrap();
+        service.checkout_branch(&main).unwrap();
+        write_file(&temp.path, "tracked.txt", "uncommitted draft");
+        git(dir, &["config", "filter.fail.smudge", "false"]);
+        assert!(service
+            .reset_current_branch_to_commit(&target, crate::services::ResetMode::Hard, None)
+            .is_err());
+        assert_eq!(
+            fs::read(temp.path.join("tracked.txt")).unwrap(),
+            b"uncommitted draft"
+        );
+        assert_eq!(child.head().unwrap().target().unwrap().to_string(), old);
+    }
+
+    #[test]
     fn checkout_and_safe_branch_deletion_follow_replacement_refs() {
         let (temp, repo) = init_test_repo("checkout_replaced_branch");
         configure_test_signature(&repo);
@@ -291,6 +541,7 @@ mod tests {
             &repo,
             &source,
             &target,
+            false,
             || {
                 let out = spawn_git_command(
                     temp.path_str(),

@@ -8,6 +8,7 @@ pub trait CommitOps: RepoRead {
         &self,
         commit_hash: &str,
         mode: ResetMode,
+        expected: Option<&crate::services::ResetSource>,
     ) -> Result<RepoSnapshot, GitError>;
     fn squash_commits(&self, hashes: Vec<String>) -> Result<RepoSnapshot, GitError>;
     fn cherry_pick_commit(

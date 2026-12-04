@@ -63,10 +63,12 @@ pub enum CenterAction {
     },
     /// "Reset ... to this commit" parent item clicked — opens submenu.
     ResetSubmenuRequested {
+        source: crate::services::ResetSource,
         commit_idx: usize,
         commit_hash: String,
     },
     ResetParentHoverChanged {
+        source: crate::services::ResetSource,
         commit_hash: String,
         hovered: bool,
     },
@@ -76,6 +78,7 @@ pub enum CenterAction {
     /// Hover-close timer fired (closes submenu if neither hovered).
     ResetCloseTimer(u64),
     ResetToCommitRequested {
+        source: Option<crate::services::ResetSource>,
         commit_hash: String,
         mode: crate::services::ResetMode,
     },

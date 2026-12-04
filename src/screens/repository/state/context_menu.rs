@@ -56,12 +56,14 @@ pub(in crate::screens::repository) fn eligible_tag_push_remote_names(
 /// State for the Reset submenu shown when user clicks "Reset ... to this commit".
 #[derive(Debug, Clone)]
 pub(in crate::screens::repository) struct ResetSubmenuState {
+    pub(in crate::screens::repository) source: crate::services::ResetSource,
     pub(in crate::screens::repository) commit_hash: String,
     pub(in crate::screens::repository) position: Point,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(in crate::screens::repository) struct ResetHoverTracker {
+    pub(in crate::screens::repository) source: crate::services::ResetSource,
     pub(in crate::screens::repository) commit_hash: String,
     pub(in crate::screens::repository) parent_hovered: bool,
     pub(in crate::screens::repository) submenu_hovered: bool,

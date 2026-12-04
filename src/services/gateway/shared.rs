@@ -541,9 +541,10 @@ impl CommitOps for GitRepositoryGateway {
         &self,
         commit_hash: &str,
         mode: ResetMode,
+        expected: Option<&crate::services::ResetSource>,
     ) -> Result<RepoSnapshot, GitError> {
         self.with_service(|service| {
-            service.reset_current_branch_to_commit(commit_hash, mode)?;
+            service.reset_current_branch_to_commit(commit_hash, mode, expected)?;
             Ok(service.load_repo(COMMIT_LOAD_LIMIT))
         })
     }

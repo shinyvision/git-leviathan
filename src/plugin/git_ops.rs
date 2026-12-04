@@ -862,7 +862,7 @@ fn run_request(
                 ResetMode::Hard => ServiceResetMode::Hard,
             };
             let snapshot = gateway
-                .reset_current_branch_to_commit(ref_name, svc_mode)
+                .reset_current_branch_to_commit(ref_name, svc_mode, None)
                 .map_err(|e| e.to_string())?;
             let mut head_payload = EventPayload::new();
             head_payload.insert(

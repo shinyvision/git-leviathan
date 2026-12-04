@@ -2,6 +2,7 @@ mod autostash;
 mod checkout;
 mod checkout_backup;
 mod cherry_pick;
+mod config_edit;
 mod conflict_resolution;
 mod diff;
 mod effective_trees;
@@ -17,6 +18,7 @@ pub(super) mod process;
 mod push;
 mod rebase;
 mod refs;
+mod remote_rename;
 mod remotes;
 mod revert;
 mod reword;
@@ -37,7 +39,7 @@ use crate::{
     services::{git_error::GitError, DirtySnapshot, RepoSnapshot},
 };
 
-pub use checkout::ResetMode;
+pub use checkout::{ResetMode, ResetSource};
 pub use conflict_resolution::{
     ConflictBlock, ConflictResolutionResult, ModifyDeleteConflict, ModifyDeleteConflictChoice,
 };
@@ -317,8 +319,9 @@ impl GitService {
         &mut self,
         commit_hash: &str,
         mode: ResetMode,
+        expected: Option<&ResetSource>,
     ) -> Result<(), GitError> {
-        checkout::reset_current_branch_to_commit(self, commit_hash, mode)
+        checkout::reset_current_branch_to_commit(self, commit_hash, mode, expected)
     }
 
     pub fn fast_forward_branch_to_branch(
@@ -986,6 +989,53 @@ mod tests {
                 .unwrap();
         assert!(output.status.success());
         assert_eq!(repo.head().unwrap().shorthand(), Some(previous.as_str()));
+    }
+
+    #[test]
+    fn remote_rename_checks_both_servers_before_changing_either() {
+        let (temp, repo) = init_test_repo("rename_both_servers");
+        let (first_path, first) = init_bare_test_repo("rename_first_server");
+        let (second_path, second) = init_bare_test_repo("rename_second_server");
+        add_remote(&repo, "origin", first_path.path_str());
+        add_remote(&repo, "second", second_path.path_str());
+        push_refspec(&repo, "origin", "HEAD:refs/heads/topic");
+        let base = first.refname_to_id("refs/heads/topic").unwrap();
+        write_file(&temp.path, "tracked.txt", "advance second");
+        let advanced = commit_all(&repo, "new second tip");
+        push_refspec(&repo, "second", "HEAD:refs/heads/topic");
+        for path in [first_path.path_str(), second_path.path_str()] {
+            let out = super::process::spawn_git_command(
+                temp.path_str(),
+                &["config", "--add", "remote.origin.pushurl", path],
+                "set push URL",
+            )
+            .unwrap();
+            assert!(out.status.success());
+        }
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        assert!(service
+            .rename_branch("refs/remotes/origin/topic", "renamed", true)
+            .is_err());
+        assert_eq!(first.refname_to_id("refs/heads/topic").unwrap(), base);
+        assert_eq!(second.refname_to_id("refs/heads/topic").unwrap(), advanced);
+        assert_eq!(
+            repo.refname_to_id("refs/remotes/origin/topic").unwrap(),
+            base
+        );
+        second
+            .reference("refs/heads/topic", base, true, "align destinations")
+            .unwrap();
+        service
+            .rename_branch("refs/remotes/origin/topic", "renamed", true)
+            .unwrap();
+        assert_eq!(
+            repo.refname_to_id("refs/remotes/origin/renamed").unwrap(),
+            base
+        );
+        for server in [first, second] {
+            assert!(server.find_reference("refs/heads/topic").is_err());
+            assert_eq!(server.refname_to_id("refs/heads/renamed").unwrap(), base);
+        }
     }
 
     #[test]
@@ -1976,6 +2026,54 @@ mod tests {
             .iter()
             .any(|file| file.path == "untracked.txt"));
     }
+    #[test]
+    fn reset_keeps_the_shown_branch_and_tip_through_dispatch() {
+        let (temp, repo) = init_test_repo("bound_reset");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let base = repo.head().unwrap().target().unwrap().to_string();
+        let current = service.current_branch_name().unwrap();
+        let source = ResetSource {
+            branch: current.clone(),
+            head: Some(base.clone()),
+        };
+        create_branch(&repo, "release");
+        service.checkout_branch("release").unwrap();
+        write_file(&temp.path, "tracked.txt", "release draft");
+        for mode in [ResetMode::Hard, ResetMode::Mixed, ResetMode::Soft] {
+            assert!(service
+                .reset_current_branch_to_commit(&base, mode, Some(&source))
+                .is_err());
+        }
+        assert_eq!(
+            fs::read(temp.path.join("tracked.txt")).unwrap(),
+            b"release draft"
+        );
+        service.checkout_branch(&current).unwrap();
+        let newer = commit_all(&repo, "new work on the same branch").to_string();
+        assert!(service
+            .reset_current_branch_to_commit(&base, ResetMode::Hard, Some(&source))
+            .is_err());
+        let shown = ResetSource {
+            branch: current,
+            head: Some(newer),
+        };
+        let lock = repo.path().join("HEAD.lock");
+        fs::write(&lock, "busy").unwrap();
+        write_file(&temp.path, "tracked.txt", "main draft");
+        assert!(service
+            .reset_current_branch_to_commit(&base, ResetMode::Hard, Some(&shown))
+            .is_err());
+        assert_eq!(
+            fs::read(temp.path.join("tracked.txt")).unwrap(),
+            b"main draft"
+        );
+        fs::remove_file(lock).unwrap();
+        service
+            .reset_current_branch_to_commit(&base, ResetMode::Hard, Some(&shown))
+            .unwrap();
+        assert_eq!(fs::read(temp.path.join("tracked.txt")).unwrap(), b"base\n");
+    }
+
     #[test]
     fn resetting_other_branch_preserves_index_and_working_tree() {
         let (temp, repo) = init_test_repo("audit_remote_reset");
