@@ -231,6 +231,11 @@ fn merged_stats_and_files<'a>(
         );
     };
 
+    let renamed = merged
+        .files
+        .iter()
+        .filter(|f| f.kind == crate::core::ChangeKind::Renamed)
+        .count();
     let stats = row![
         assets::sidebar_icon(assets::PENCIL, theme::TEXT_SECONDARY),
         text(format!("{} modified", merged.modified_count))
@@ -246,11 +251,21 @@ fn merged_stats_and_files<'a>(
             .style(|_: &Theme| text::Style {
                 color: Some(theme::ACCENT_RED),
             }),
-        horizontal_space(),
-    ]
-    .padding(Padding::from([6, 10]))
-    .spacing(4)
-    .align_y(iced::Alignment::Center);
+    ];
+    let stats = if renamed > 0 {
+        stats.push(
+            text(format!("{renamed} renamed"))
+                .size(theme::FONT_SM)
+                .style(style::secondary_text),
+        )
+    } else {
+        stats
+    };
+    let stats = stats
+        .push(horizontal_space())
+        .padding(Padding::from([6, 10]))
+        .spacing(4)
+        .align_y(iced::Alignment::Center);
 
     let files = if merged.files.is_empty() {
         file_list_status("No file changes")

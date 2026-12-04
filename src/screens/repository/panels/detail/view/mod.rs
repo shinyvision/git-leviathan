@@ -288,6 +288,21 @@ fn detail_panel_content(screen: DetailViewModel<'_>) -> Element<'_, Message> {
             .into(),
         );
     }
+    let renamed = screen
+        .commit_diff_state
+        .map(|d| d.renamed_count)
+        .unwrap_or(0);
+    if renamed > 0 {
+        stats_items.push(
+            row![
+                assets::sidebar_icon(assets::SWIPE, theme::ACCENT_ORANGE),
+                text(format!("{renamed} renamed")).size(theme::FONT_SM),
+            ]
+            .spacing(4)
+            .align_y(iced::Alignment::Center)
+            .into(),
+        );
+    }
     if diff_added > 0 {
         stats_items.push(
             row![

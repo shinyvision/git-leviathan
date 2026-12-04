@@ -110,10 +110,12 @@ pub(super) fn load_commit_media_sources(
     let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
 
     let mut new = source_from_tree(repo, tree.as_ref(), file_path, limit);
-    let old = source_from_tree(repo, parent_tree.as_ref(), file_path, limit);
+    let old_path =
+        super::diff::history_old_path(repo, parent_tree.as_ref(), tree.as_ref(), file_path)?;
+    let old = source_from_tree(repo, parent_tree.as_ref(), &old_path, limit);
 
     // Stash commits keep untracked files in a third parent.
-    if new.is_missing() && old.is_missing() && super::diff::is_current_stash_commit(repo, oid) {
+    if new.is_missing() && super::diff::is_current_stash_commit(repo, oid) {
         if let Some(untracked) = commit.parent(2).ok().and_then(|p| p.tree().ok()) {
             new = source_from_tree(repo, Some(&untracked), file_path, limit);
         }
@@ -144,9 +146,15 @@ pub(super) fn load_merged_media_sources(
     let oldest = find_commit_or(&repo, parse_oid(hashes.last().expect("non-empty"))?)?;
     let newest_tree = newest.tree().ok();
     let oldest_parent_tree = oldest.parent(0).ok().and_then(|p| p.tree().ok());
+    let old_path = super::diff::history_old_path(
+        &repo,
+        oldest_parent_tree.as_ref(),
+        newest_tree.as_ref(),
+        file_path,
+    )?;
     Ok(MediaDiffSources {
         file_path: file_path.to_string(),
-        old: source_from_tree(&repo, oldest_parent_tree.as_ref(), file_path, limit),
+        old: source_from_tree(&repo, oldest_parent_tree.as_ref(), &old_path, limit),
         new: source_from_tree(&repo, newest_tree.as_ref(), file_path, limit),
     })
 }

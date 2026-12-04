@@ -44,6 +44,15 @@ pub(super) enum RewriteCommand {
     Rebase,
 }
 
+impl RewriteCommand {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Amend => "amend",
+            Self::Rebase => "rebase",
+        }
+    }
+}
+
 impl PostHook {
     fn name(&self) -> &'static str {
         match self {
@@ -65,11 +74,7 @@ impl PostHook {
                 if *branch_checkout { "1" } else { "0" }.to_string(),
             ],
             PostHook::Merge { squash } => vec![if *squash { "1" } else { "0" }.to_string()],
-            PostHook::Rewrite { command, .. } => vec![match command {
-                RewriteCommand::Amend => "amend",
-                RewriteCommand::Rebase => "rebase",
-            }
-            .to_string()],
+            PostHook::Rewrite { command, .. } => vec![command.as_str().to_owned()],
         }
     }
 

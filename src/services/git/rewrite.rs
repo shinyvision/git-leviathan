@@ -151,14 +151,37 @@ impl<'a> BranchRewrite<'a> {
                 "repository changed during history rewrite".into(),
             ));
         }
-        tx.set_target(&self.branch, new_tip, None, operation)
-            .and_then(|_| tx.commit())
-            .map_err(|e| wrap_git2_error("update branch", e))?;
         let command = if operation == "reword" && old == self.tip {
             RewriteCommand::Amend
         } else {
             RewriteCommand::Rebase
         };
+        let mappings = rewritten
+            .iter()
+            .filter(|(old, new)| old != new)
+            .map(|(old, new)| format!("{old} {new}\n"))
+            .collect::<String>();
+        if !mappings.is_empty() {
+            let mut notes = std::process::Command::new("git");
+            notes
+                .current_dir(super::helpers::command_dir(self.repo)?)
+                .args(["notes", "copy"])
+                .arg(format!("--for-rewrite={}", command.as_str()));
+            let output = super::process::spawn_program(
+                notes,
+                mappings.as_bytes(),
+                "copy notes to rewritten commits",
+            )?;
+            if !output.status.success() {
+                return Err(GitError::Other(format!(
+                    "copy notes to rewritten commits: {}",
+                    super::helpers::process_output_detail(&output)
+                )));
+            }
+        }
+        tx.set_target(&self.branch, new_tip, None, operation)
+            .and_then(|_| tx.commit())
+            .map_err(|e| wrap_git2_error("update branch", e))?;
         hooks::run(self.repo, PostHook::Rewrite { command, rewritten });
         Ok(())
     }
@@ -280,6 +303,82 @@ mod tests {
         checkout_branch_for_setup, commit_all, configure_test_signature, create_branch,
         init_test_repo, write_file,
     };
+
+    #[test]
+    fn reword_preserves_multiline_extra_headers_and_removes_the_old_commit_signature() {
+        let (temp, repo) = init_test_repo("rewrite_metadata");
+        configure_test_signature(&repo);
+        let head = repo.head().unwrap().target().unwrap();
+        let odb = repo.odb().unwrap();
+        let object = odb.read(head).unwrap();
+        let mut bytes = object.data().to_vec();
+        let boundary = bytes.windows(2).position(|w| w == b"\n\n").unwrap() + 1;
+        bytes.splice(
+            boundary..boundary,
+            b"review-metadata stored\n second line\ngpgsig stale signature\n old continuation\n"
+                .iter()
+                .copied(),
+        );
+        let signed = odb.write(git2::ObjectType::Commit, &bytes).unwrap();
+        repo.head()
+            .unwrap()
+            .set_target(signed, "test original")
+            .unwrap();
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        service
+            .reword_commit(&signed.to_string(), "new message")
+            .unwrap();
+        let new = repo.head().unwrap().peel_to_commit().unwrap();
+        let header = new.raw_header().unwrap();
+        assert!(header.contains("review-metadata stored\n second line"));
+        assert!(!header.contains("gpgsig"));
+        assert_eq!(new.message(), Some("new message"));
+    }
+
+    #[test]
+    fn history_rewrites_copy_configured_notes_for_the_replaced_commits() {
+        let (temp, repo) = init_test_repo("configured_rewrite_notes");
+        configure_test_signature(&repo);
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let note_ref = "refs/notes/validation";
+        repo.config()
+            .unwrap()
+            .set_str("notes.rewriteRef", note_ref)
+            .unwrap();
+        let mut commits = vec![repo.head().unwrap().target().unwrap()];
+        for name in ["second", "third"] {
+            write_file(&temp.path, name, name);
+            commits.push(commit_all(&repo, name));
+        }
+        let sig = repo.signature().unwrap();
+        for (i, id) in commits.iter().enumerate() {
+            repo.note(&sig, &sig, Some(note_ref), *id, &format!("note {i}"), false)
+                .unwrap();
+        }
+        service
+            .reword_commit(&commits[1].to_string(), "updated")
+            .unwrap();
+        let tip = repo.head().unwrap().peel_to_commit().unwrap();
+        let new_parent = tip.parent_id(0).unwrap();
+        assert_eq!(
+            repo.find_note(Some(note_ref), tip.id()).unwrap().message(),
+            Some("note 2")
+        );
+        assert_eq!(
+            repo.find_note(Some(note_ref), new_parent)
+                .unwrap()
+                .message(),
+            Some("note 1")
+        );
+        service
+            .squash_commits(vec![tip.id().to_string(), new_parent.to_string()])
+            .unwrap();
+        let combined = repo
+            .find_note(Some(note_ref), repo.head().unwrap().target().unwrap())
+            .unwrap();
+        assert!(combined.message().unwrap().contains("note 1"));
+        assert!(combined.message().unwrap().contains("note 2"));
+    }
 
     #[test]
     fn signing_failure_keeps_the_entire_branch_at_its_original_tip() {

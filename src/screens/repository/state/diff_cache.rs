@@ -98,6 +98,10 @@ impl DiffCache {
                 diff.modified_count = modified_count;
                 diff.added_count = added_count;
                 diff.deleted_count = deleted_count;
+                diff.renamed_count = files
+                    .iter()
+                    .filter(|f| f.kind == crate::core::ChangeKind::Renamed)
+                    .count() as u32;
                 diff.files = files;
                 diff.diff_loaded = true;
             }

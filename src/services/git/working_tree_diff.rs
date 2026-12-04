@@ -215,7 +215,15 @@ pub(super) fn load_working_tree_diff(
             }
         },
     )?;
-    if old_path != file_path {
+    add_rename_header(&mut result, &old_path);
+    result.dirty_signature = Some(signature_for_paths(
+        repo, &old_path, file_path, is_staged, attributes,
+    ));
+    Ok(result)
+}
+
+fn add_rename_header(result: &mut WorkingTreeDiffResult, old_path: &str) {
+    if old_path != result.file_path {
         result.lines.insert(
             0,
             WorkingTreeDiffLine {
@@ -227,10 +235,6 @@ pub(super) fn load_working_tree_diff(
             },
         );
     }
-    result.dirty_signature = Some(signature_for_paths(
-        repo, &old_path, file_path, is_staged, attributes,
-    ));
-    Ok(result)
 }
 
 /// Native Git interprets checkout filters and sparse indexes. For an
@@ -445,10 +449,6 @@ fn load_commit_file_diff_from_repo(
     commit_hash: &str,
     file_path: &str,
 ) -> Result<WorkingTreeDiffResult, GitError> {
-    let mut opts = git2::DiffOptions::new();
-    opts.pathspec(super::paths::bytes(file_path).as_ref())
-        .disable_pathspec_match(true);
-
     let commit_oid = git2::Oid::from_str(commit_hash)
         .map_err(|e| GitError::Other(format!("invalid commit hash: {e}")))?;
     let commit = find_commit_or(repo, commit_oid)?;
@@ -456,31 +456,61 @@ fn load_commit_file_diff_from_repo(
     let tree = commit.tree().ok();
     let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
 
-    let diff = repo
-        .diff_tree_to_tree(parent_tree.as_ref(), tree.as_ref(), Some(&mut opts))
-        .map_err(|e| wrap_git2_error("create commit diff", e))?;
-
-    if diff.deltas().len() == 0 {
-        if let Some(untracked_tree) = stash_untracked_tree_for_path(repo, &commit, file_path) {
-            let mut untracked_opts = git2::DiffOptions::new();
-            untracked_opts
-                .pathspec(super::paths::bytes(file_path).as_ref())
-                .disable_pathspec_match(true);
-            let untracked_diff = repo
-                .diff_tree_to_tree(None, Some(&untracked_tree), Some(&mut untracked_opts))
-                .map_err(|e| wrap_git2_error("create stash untracked file diff", e))?;
-            return process_git_diff(untracked_diff, file_path, FileContent::missing, || {
-                content_from_tree(repo, Some(&untracked_tree), file_path)
-            });
+    if tree
+        .as_ref()
+        .is_none_or(|t| t.get_path(&super::paths::native(file_path)).is_err())
+    {
+        if let Some(untracked) = stash_untracked_tree_for_path(repo, &commit, file_path) {
+            return history_file_diff_from_path(
+                repo,
+                parent_tree.as_ref(),
+                Some(&untracked),
+                file_path,
+                file_path,
+            );
         }
     }
+    history_file_diff(repo, parent_tree.as_ref(), tree.as_ref(), file_path)
+}
 
-    process_git_diff(
+pub(super) fn history_file_diff(
+    repo: &git2::Repository,
+    old_tree: Option<&git2::Tree>,
+    new_tree: Option<&git2::Tree>,
+    file_path: &str,
+) -> Result<WorkingTreeDiffResult, GitError> {
+    let old_path = super::diff::history_old_path(repo, old_tree, new_tree, file_path)?;
+    history_file_diff_from_path(repo, old_tree, new_tree, &old_path, file_path)
+}
+
+fn history_file_diff_from_path(
+    repo: &git2::Repository,
+    old_tree: Option<&git2::Tree>,
+    new_tree: Option<&git2::Tree>,
+    old_path: &str,
+    file_path: &str,
+) -> Result<WorkingTreeDiffResult, GitError> {
+    let mut opts = git2::DiffOptions::new();
+    opts.pathspec(super::paths::bytes(file_path).as_ref())
+        .disable_pathspec_match(true);
+    if old_path != file_path {
+        opts.pathspec(super::paths::bytes(old_path).as_ref());
+    }
+    let mut diff = repo
+        .diff_tree_to_tree(old_tree, new_tree, Some(&mut opts))
+        .map_err(|e| wrap_git2_error("create commit file diff", e))?;
+    if old_path != file_path {
+        diff.find_similar(Some(git2::DiffFindOptions::new().renames(true)))
+            .map_err(|e| wrap_git2_error("match renamed file", e))?;
+    }
+    let mut result = process_git_diff(
         diff,
         file_path,
-        || content_from_tree(repo, parent_tree.as_ref(), file_path),
-        || content_from_tree(repo, tree.as_ref(), file_path),
-    )
+        || content_from_tree(repo, old_tree, old_path),
+        || content_from_tree(repo, new_tree, file_path),
+    )?;
+    add_rename_header(&mut result, old_path);
+    Ok(result)
 }
 
 fn stash_untracked_tree_for_path<'repo>(
@@ -533,7 +563,18 @@ where
             }
             true
         },
-        None,
+        Some(&mut |delta, _binary| {
+            if *in_target_file.borrow() && delta.old_file().id() != delta.new_file().id() {
+                lines.borrow_mut().push(WorkingTreeDiffLine {
+                    line_type: DiffLineType::FileHeader,
+                    content: "Binary file changed".into(),
+                    old_lineno: None,
+                    new_lineno: None,
+                    segments: vec![],
+                });
+            }
+            true
+        }),
         Some(
             &mut |_delta: git2::DiffDelta<'_>, hunk: git2::DiffHunk<'_>| {
                 if *in_target_file.borrow() {

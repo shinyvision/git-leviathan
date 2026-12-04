@@ -33,43 +33,54 @@ pub(super) fn load_merged_commit_file_diff(
     let oldest_commit = find_commit_or(&repo, oldest_oid)?;
     let oldest_parent_tree = oldest_commit.parent(0).ok().and_then(|p| p.tree().ok());
 
-    let mut opts = git2::DiffOptions::new();
-    opts.pathspec(super::paths::bytes(file_path).as_ref())
-        .disable_pathspec_match(true);
-
-    let diff = repo
-        .diff_tree_to_tree(
-            oldest_parent_tree.as_ref(),
-            newest_tree.as_ref(),
-            Some(&mut opts),
-        )
-        .map_err(|e| wrap_git2_error("create merged commit file diff", e))?;
-
-    let old_content = || content_from_tree(&repo, oldest_parent_tree.as_ref(), file_path);
-    let new_content = || content_from_tree(&repo, newest_tree.as_ref(), file_path);
-
-    super::working_tree_diff::process_git_diff(diff, file_path, old_content, new_content)
+    super::working_tree_diff::history_file_diff(
+        &repo,
+        oldest_parent_tree.as_ref(),
+        newest_tree.as_ref(),
+        file_path,
+    )
 }
 
 fn parse_oid(hash: &str) -> Result<git2::Oid, GitError> {
     git2::Oid::from_str(hash).map_err(|e| GitError::Other(format!("invalid commit hash: {e}")))
 }
 
-fn content_from_tree(
+fn tree_changes<'repo>(
+    repo: &'repo Repository,
+    old: Option<&git2::Tree>,
+    new: Option<&git2::Tree>,
+) -> Result<git2::Diff<'repo>, GitError> {
+    let mut opts = git2::DiffOptions::new();
+    opts.include_typechange(true);
+    let mut diff = repo
+        .diff_tree_to_tree(old, new, Some(&mut opts))
+        .map_err(|e| wrap_git2_error("compare commit trees", e))?;
+    diff.find_similar(None)
+        .map_err(|e| wrap_git2_error("detect renamed files", e))?;
+    Ok(diff)
+}
+
+pub(super) fn history_old_path(
     repo: &Repository,
-    tree: Option<&git2::Tree>,
-    file_path: &str,
-) -> super::working_tree_diff::FileContent {
-    let Some(tree) = tree else {
-        return super::working_tree_diff::FileContent::missing();
-    };
-    let Ok(entry) = tree.get_path(&super::paths::native(file_path)) else {
-        return super::working_tree_diff::FileContent::missing();
-    };
-    let Ok(blob) = repo.find_blob(entry.id()) else {
-        return super::working_tree_diff::FileContent::missing();
-    };
-    super::working_tree_diff::content_from_blob(&blob)
+    old: Option<&git2::Tree>,
+    new: Option<&git2::Tree>,
+    path: &str,
+) -> Result<String, GitError> {
+    let native = super::paths::native(path);
+    if old.is_some_and(|tree| tree.get_path(&native).is_err())
+        && new.is_some_and(|tree| tree.get_path(&native).is_ok())
+    {
+        for delta in tree_changes(repo, old, new)?.deltas() {
+            if delta.status() == git2::Delta::Renamed
+                && delta.new_file().path() == Some(native.as_path())
+            {
+                if let Some(from) = delta.old_file().path() {
+                    return Ok(super::paths::display(from));
+                }
+            }
+        }
+    }
+    Ok(path.to_owned())
 }
 
 pub(super) fn load_merged_commit_diff(
@@ -93,47 +104,13 @@ pub(super) fn load_merged_commit_diff(
     let oldest_commit = find_commit_or(&repo, oldest_oid)?;
     let oldest_parent_tree = oldest_commit.parent(0).ok().and_then(|p| p.tree().ok());
 
-    let diff = repo
-        .diff_tree_to_tree(oldest_parent_tree.as_ref(), newest_tree.as_ref(), None)
-        .map_err(|e| wrap_git2_error("create merged commit diff", e))?;
-
-    let mut modified_count = 0u32;
-    let mut added_count = 0u32;
-    let mut deleted_count = 0u32;
-    let mut files: Vec<ChangedFile> = Vec::new();
-
-    let _ = diff.foreach(
-        &mut |delta, _progress| {
-            let path = delta
-                .new_file()
-                .path()
-                .or_else(|| delta.old_file().path())
-                .map(super::paths::display)
-                .unwrap_or_default();
-
-            let kind = match delta.status() {
-                git2::Delta::Added => {
-                    added_count += 1;
-                    ChangeKind::Added
-                }
-                git2::Delta::Deleted => {
-                    deleted_count += 1;
-                    ChangeKind::Deleted
-                }
-                _ => {
-                    modified_count += 1;
-                    ChangeKind::Modified
-                }
-            };
-            files.push(ChangedFile { path, kind });
-            true
-        },
-        None,
-        None,
-        None,
-    );
-
-    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut stats = DiffStats::default();
+    stats.add_diff(&tree_changes(
+        &repo,
+        oldest_parent_tree.as_ref(),
+        newest_tree.as_ref(),
+    )?);
+    let (modified_count, added_count, deleted_count, files) = stats.finish();
 
     Ok(MergedCommitDiffResult {
         hashes: hashes.to_vec(),
@@ -156,7 +133,7 @@ pub(super) fn load_commit_diff(
     let repo = Repository::open(repo_path).map_err(|e| wrap_git2_error("open repo", e))?;
     let oid = parse_oid(hash)?;
     let commit = find_commit_or(&repo, oid)?;
-    let (modified_count, added_count, deleted_count, files) = diff_stats(&repo, &commit);
+    let (modified_count, added_count, deleted_count, files) = diff_stats(&repo, &commit)?;
     span.finish_with("files", files.len());
     Ok(CommitDiffResult {
         commit_idx,
@@ -168,20 +145,16 @@ pub(super) fn load_commit_diff(
     })
 }
 
-pub(super) fn diff_stats(
+fn diff_stats(
     repo: &Repository,
     commit: &git2::Commit,
-) -> (u32, u32, u32, Vec<ChangedFile>) {
-    let tree = commit.tree().ok();
+) -> Result<(u32, u32, u32, Vec<ChangedFile>), GitError> {
+    let tree = commit
+        .tree()
+        .map_err(|e| wrap_git2_error("read commit tree", e))?;
     let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
-
-    let diff = match repo.diff_tree_to_tree(parent_tree.as_ref(), tree.as_ref(), None) {
-        Ok(d) => d,
-        Err(_) => return (0, 0, 0, vec![]),
-    };
-
     let mut stats = DiffStats::default();
-    stats.add_diff(&diff);
+    stats.add_diff(&tree_changes(repo, parent_tree.as_ref(), Some(&tree))?);
 
     if is_current_stash_commit(repo, commit.id()) {
         if let Some(untracked_tree) = commit.parent(2).ok().and_then(|p| p.tree().ok()) {
@@ -201,7 +174,7 @@ pub(super) fn diff_stats(
         }
     }
 
-    stats.finish()
+    Ok(stats.finish())
 }
 
 #[derive(Default)]
@@ -214,15 +187,9 @@ struct DiffStats {
 
 impl DiffStats {
     fn add_diff(&mut self, diff: &git2::Diff<'_>) {
-        let _ = diff.foreach(
-            &mut |delta, _progress| {
-                self.add_delta(delta);
-                true
-            },
-            None,
-            None,
-            None,
-        );
+        for delta in diff.deltas() {
+            self.add_delta(delta);
+        }
     }
 
     fn add_delta(&mut self, delta: git2::DiffDelta<'_>) {
@@ -234,7 +201,8 @@ impl DiffStats {
             .unwrap_or_default();
 
         let kind = match delta.status() {
-            git2::Delta::Added => {
+            git2::Delta::Renamed => ChangeKind::Renamed,
+            git2::Delta::Added | git2::Delta::Copied => {
                 self.added_count += 1;
                 ChangeKind::Added
             }
@@ -285,6 +253,56 @@ mod tests {
             .iter()
             .find(|file| file.path == path)
             .map(|file| file.kind.clone())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_shows_one_row_per_type_change_and_uses_both_rename_paths() {
+        let (temp, repo) = init_test_repo("history_file_kinds");
+        write_file(&temp.path, "old", "keep this content");
+        write_file(&temp.path, "type", "ordinary file");
+        commit_all(&repo, "before");
+        fs::rename(temp.path.join("old"), temp.path.join("new")).unwrap();
+        fs::remove_file(temp.path.join("type")).unwrap();
+        std::os::unix::fs::symlink("target", temp.path.join("type")).unwrap();
+        let change = commit_all(&repo, "rename and replace").to_string();
+        write_file(&temp.path, "later", "later");
+        let later = commit_all(&repo, "later").to_string();
+        let hashes = [later, change.clone()];
+        let diff = load_commit_diff(temp.path_str(), 0, &change).unwrap();
+        let range = super::load_merged_commit_diff(temp.path_str(), &hashes).unwrap();
+        for files in [&diff.files, &range.files] {
+            assert_eq!(files.iter().filter(|f| f.path == "type").count(), 1);
+            assert_eq!(kind_for(files, "type"), Some(ChangeKind::Modified));
+            assert_eq!(kind_for(files, "new"), Some(ChangeKind::Renamed));
+            assert_eq!(kind_for(files, "old"), None);
+        }
+        let service = GitService::open(temp.path_str()).unwrap();
+        for patch in [
+            service.load_commit_file_diff(&change, "new").unwrap(),
+            super::load_merged_commit_file_diff(temp.path_str(), &hashes, "new").unwrap(),
+        ] {
+            assert_eq!(patch.lines.len(), 1);
+            assert_eq!(patch.lines[0].content, "Renamed from old");
+            assert_eq!(patch.old_file_content.as_deref(), Some("keep this content"));
+            assert_eq!(patch.new_file_content, patch.old_file_content);
+        }
+        use super::super::media_diff::{load_commit_media_sources, load_merged_media_sources};
+        use crate::services::media::MediaKind;
+        for sources in [
+            load_commit_media_sources(&repo, &change, "new", MediaKind::Image).unwrap(),
+            load_merged_media_sources(temp.path_str(), &hashes, "new", MediaKind::Image).unwrap(),
+        ] {
+            assert!(!sources.old.is_missing());
+            assert!(!sources.new.is_missing());
+        }
+        repo.config()
+            .unwrap()
+            .set_bool("diff.renames", false)
+            .unwrap();
+        let diff = load_commit_diff(temp.path_str(), 0, &change).unwrap();
+        assert_eq!(kind_for(&diff.files, "old"), Some(ChangeKind::Deleted));
+        assert_eq!(kind_for(&diff.files, "new"), Some(ChangeKind::Added));
     }
 
     #[test]
