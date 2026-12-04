@@ -42,6 +42,8 @@ impl Template {
 
     pub(super) fn manifest(self, id: &str) -> String {
         let capabilities = match self {
+            Self::MainBar | Self::LazyLoaded => "capabilities = [\"ui:region:main_bar\"]\n",
+            Self::SidebarPanel => "capabilities = [\"ui:region:repository\"]\n",
             Self::GraphDecoration => "capabilities = [\"ui:decoration:graph\"]\n",
             Self::DiffDecoration => "capabilities = [\"ui:decoration:diff\"]\n",
             _ => "",
@@ -137,20 +139,19 @@ leviathan.keymap.set("repository", "<leader>r", "{id}.refresh", {{
                 r##"leviathan.ui.graph_decoration("HEAD", {{
   kind = "badge",
   id = "plugin.{id}.head_badge",
-  label = "{id}",
-  color = "#66D9EF",
-  priority = 100,
+  text = "{id}",
+  bg = "#66D9EF",
 }})
 "##
             ),
             Self::DiffDecoration => format!(
                 r#"leviathan.ui.diff_decoration({{
   kind = "line_hint",
+  severity = "info",
   id = "plugin.{id}.hint",
   file = "README.md",
   line = 1,
   text = "{id}",
-  priority = 100,
 }})
 "#
             ),

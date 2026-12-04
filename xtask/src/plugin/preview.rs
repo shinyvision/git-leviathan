@@ -72,12 +72,25 @@ pub(super) fn run_preview(path: &Path, context: Value) -> DynResult<Value> {
     let state = Rc::new(RefCell::new(PreviewState::default()));
     install_preview_api(&lua, state.clone(), context.clone())?;
     set_package_path(&lua, path)?;
-    if let Err(e) = lua.load(&source).set_name(path_label(&init_path)).exec() {
-        state.borrow_mut().diagnostics.push(json!({
-            "level": "error",
-            "code": "preview.lua_error",
-            "message": e.to_string(),
-        }));
+    match lua.load(&source).set_name(path_label(&init_path)).exec() {
+        Ok(()) => {
+            for file in super::after_plugin_files(path)? {
+                let name = path_label(&file);
+                let result = fs::read(&file)
+                    .map_err(mlua::Error::external)
+                    .and_then(|bytes| lua.load(bytes).set_name(&name).exec());
+                if let Err(error) = result {
+                    state.borrow_mut().diagnostics.push(json!({
+                        "level": "error", "code": "lua.after_failed", "path": name,
+                        "message": error.to_string(),
+                    }));
+                }
+            }
+        }
+        Err(error) => state.borrow_mut().diagnostics.push(json!({
+            "level": "error", "code": "preview.lua_error", "path": path_label(&init_path),
+            "message": error.to_string(),
+        })),
     }
 
     let state = state.borrow();
@@ -162,7 +175,7 @@ fn install_slot_api(
     Ok(())
 }
 
-fn install_region_api(lua: &Lua, ui: &Table) -> DynResult<()> {
+pub(super) fn install_region_api(lua: &Lua, ui: &Table) -> DynResult<()> {
     let region = lua.create_table()?;
     region.set(
         "list",
@@ -220,7 +233,19 @@ fn install_extension_api(
     let graph_context = context.clone();
     ui.set(
         "graph_decoration",
-        lua.create_function(move |lua, (commit_hash, spec): (String, LuaValue)| {
+        lua.create_function(move |lua, (commit, spec): (LuaValue, LuaValue)| {
+            let commit_hash: String = match commit {
+                LuaValue::String(hash) => hash.to_str()?.to_owned(),
+                LuaValue::Table(commit) => commit.get("hash")?,
+                _ => {
+                    return Err(mlua::Error::external(
+                        "expected a commit hash or commit table",
+                    ))
+                }
+            };
+            if commit_hash.is_empty() {
+                return Err(mlua::Error::external("commit hash must not be empty"));
+            }
             let mut record = contribution_record(lua, "graph_decoration", spec, &graph_context)?;
             record["commit_hash"] = json!(commit_hash);
             state_for_graph.borrow_mut().contributions.push(record);

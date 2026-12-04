@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -106,24 +107,7 @@ fn plugin_test(args: &[String]) -> DynResult<()> {
         return Err("plugin test stopped because lint failed".into());
     }
 
-    let lua_files = lua_files_for_test(&path)?;
-    if lua_files.is_empty() {
-        return Err("no Lua files found to test".into());
-    }
-
-    let lua = Lua::new();
-    install_test_stubs(&lua, &path)?;
-    set_package_path(&lua, &path)?;
-
-    for file in lua_files {
-        let source = fs::read_to_string(&file)?;
-        lua.load(&source)
-            .set_name(path_label(&file))
-            .exec()
-            .map_err(|e| format!("{} failed: {e}", file.display()))?;
-        println!("ok {}", file.display());
-    }
-    Ok(())
+    run_lua_smoke_tests(&path)
 }
 
 fn plugin_lint(args: &[String]) -> DynResult<LintReport> {
@@ -180,6 +164,7 @@ fn run_lua_smoke_tests(path: &Path) -> DynResult<()> {
             .set_name(path_label(&file))
             .exec()
             .map_err(|e| format!("{} failed: {e}", file.display()))?;
+        println!("ok {}", file.display());
     }
     Ok(())
 }
@@ -392,11 +377,12 @@ fn plugin_install(args: &[String]) -> DynResult<()> {
     )?;
     verify_package_with_context(&package, &verify)?;
     verify_package_file_against_registry(&package_path, &package, &verify)?;
-    install_package(&package, &plugins_dir, force)?;
     let lockfile = lockfile.unwrap_or_else(|| plugins_dir.join("plugins.lock"));
-    update_install_lock(
-        &lockfile,
+    install_package(
         &package,
+        &plugins_dir,
+        force,
+        &lockfile,
         &package_path,
         flags.registry.as_deref(),
     )?;
@@ -625,20 +611,96 @@ fn verify_package_with_context(package: &PluginPackage, context: &VerifyContext)
     Ok(())
 }
 
-fn install_package(package: &PluginPackage, plugins_dir: &Path, force: bool) -> DynResult<()> {
+fn install_package(
+    package: &PluginPackage,
+    plugins_dir: &Path,
+    force: bool,
+    lockfile: &Path,
+    package_path: &Path,
+    registry: Option<&Path>,
+) -> DynResult<()> {
+    fs::create_dir_all(plugins_dir)?;
+    let plugins_dir = plugins_dir.canonicalize()?;
     let target_dir = plugins_dir.join(&package.plugin.id);
-    if target_dir.exists() {
-        if !force {
+    let lock_parent = lockfile
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(lock_parent)?;
+    let lockfile = match lockfile.canonicalize() {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => lock_parent
+            .canonicalize()?
+            .join(lockfile.file_name().ok_or("missing lockfile name")?),
+        Err(e) => return Err(e.into()),
+    };
+    if lockfile.starts_with(&target_dir) {
+        return Err("the install lockfile must be outside the plugin being replaced".into());
+    }
+    // Serialize the directory swap as well as read/modify/write of a custom
+    // lockfile shared by multiple plugin directories. Stable sidecar inodes
+    // keep the advisory locks valid across renames and release on process exit.
+    let mut lock_name = lockfile.as_os_str().to_os_string();
+    lock_name.push(".lck");
+    let mut guards = Vec::new();
+    for path in BTreeSet::from([plugins_dir.join(".install.lck"), PathBuf::from(lock_name)]) {
+        let guard = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        guard.lock()?;
+        guards.push(guard);
+    }
+    let existing = target_dir.try_exists()?;
+    if existing && !force {
+        return Err(format!(
+            "{} already exists; pass --force to replace it",
+            target_dir.display()
+        )
+        .into());
+    }
+    let next_lock = prepare_install_lock(&lockfile, package, package_path, registry)?;
+    let transaction = tempfile::Builder::new()
+        .prefix(".install-")
+        .tempdir_in(&plugins_dir)?;
+    let staged = transaction.path().join("new");
+    let previous = transaction.path().join("previous");
+    extract_package(package, &staged)?;
+    if existing {
+        fs::rename(&target_dir, &previous)?;
+    }
+    let publish = || -> DynResult<()> {
+        fs::rename(&staged, &target_dir)?;
+        next_lock.persist(&lockfile)?;
+        Ok(())
+    };
+    if let Err(error) = publish() {
+        let restore = || -> std::io::Result<()> {
+            if !staged.try_exists()? {
+                fs::rename(&target_dir, &staged)?;
+            }
+            if existing {
+                fs::rename(&previous, &target_dir)?;
+            }
+            Ok(())
+        };
+        if let Err(recovery) = restore() {
+            let backup = transaction.keep();
             return Err(format!(
-                "{} already exists; pass --force to replace it",
-                target_dir.display()
+                "install failed: {error}; rollback failed: {recovery}. Recovery files: {}",
+                backup.display()
             )
             .into());
         }
-        fs::remove_dir_all(&target_dir)?;
+        return Err(error);
     }
+    Ok(())
+}
 
-    fs::create_dir_all(&target_dir)?;
+fn extract_package(package: &PluginPackage, target_dir: &Path) -> DynResult<()> {
+    fs::create_dir(target_dir)?;
     for file in &package.files {
         validate_package_path(&file.path)?;
         let target = target_dir.join(&file.path);
@@ -1226,13 +1288,16 @@ struct InstalledPackage {
     signatures: Vec<RegistrySignature>,
 }
 
-fn update_install_lock(
+fn prepare_install_lock(
     lockfile: &Path,
     package: &PluginPackage,
     package_path: &Path,
     registry: Option<&Path>,
-) -> DynResult<()> {
-    let mut lock = if lockfile.is_file() {
+) -> DynResult<tempfile::NamedTempFile> {
+    let present = lockfile.try_exists()?;
+    let mut lock = if present {
+        // Preserve the write-permission check even though publication uses a rename.
+        fs::OpenOptions::new().write(true).open(lockfile)?;
         toml::from_str::<InstallLock>(&fs::read_to_string(lockfile)?)?
     } else {
         InstallLock {
@@ -1257,13 +1322,16 @@ fn update_install_lock(
     lock.plugins.retain(|entry| entry.id != package.plugin.id);
     lock.plugins.push(installed);
     lock.plugins.sort_by(|a, b| a.id.cmp(&b.id));
-    if let Some(parent) = lockfile.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    let mut staged =
+        tempfile::NamedTempFile::new_in(lockfile.parent().ok_or("missing lockfile parent")?)?;
+    if present {
+        staged
+            .as_file()
+            .set_permissions(fs::metadata(lockfile)?.permissions())?;
     }
-    fs::write(lockfile, toml::to_string(&lock)?)?;
-    Ok(())
+    staged.write_all(toml::to_string(&lock)?.as_bytes())?;
+    staged.as_file().sync_all()?;
+    Ok(staged)
 }
 
 fn package_from_path(path: &Path, verify: &VerifyContext) -> DynResult<PluginPackage> {
@@ -1427,11 +1495,28 @@ fn lua_source_files(root: &Path, include_tests: bool) -> DynResult<Vec<PathBuf>>
     Ok(files)
 }
 
+fn after_plugin_files(root: &Path) -> DynResult<Vec<PathBuf>> {
+    let dir = root.join("after/plugin");
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension() == Some(OsStr::new("lua")) && path.is_file() {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
 fn lua_files_for_test(root: &Path) -> DynResult<Vec<PathBuf>> {
     let mut files = Vec::new();
     let init = root.join("init.lua");
     if init.is_file() {
         files.push(init);
+        files.extend(after_plugin_files(root)?);
     }
     let tests = root.join("tests");
     if tests.is_dir() {
@@ -1471,14 +1556,7 @@ fn install_test_stubs(lua: &Lua, plugin_path: &Path) -> DynResult<()> {
     }
 
     let ui: Table = leviathan.get("ui")?;
-    let region_fn = lua.create_function(|lua, _name: String| {
-        let region = lua.create_table()?;
-        for name in ["add", "remove", "replace"] {
-            region.set(name, lua.create_function(|_, _: mlua::Value| Ok(()))?)?;
-        }
-        Ok(region)
-    })?;
-    ui.set("region", region_fn)?;
+    preview::install_region_api(lua, &ui)?;
 
     let command: Table = leviathan.get("command")?;
     let commands = lua.create_table()?;
@@ -1664,6 +1742,93 @@ fn title_case_id(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_generated_template_passes_certification() {
+        for kind in [
+            "main-bar",
+            "repository-sidebar",
+            "command-keymap",
+            "graph-decoration",
+            "diff-decoration",
+            "service-provider",
+            "lazy-loaded",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let template = Template::by_name(kind).unwrap();
+            fs::create_dir(root.join("tests")).unwrap();
+            fs::write(root.join("plugin.toml"), template.manifest("sample")).unwrap();
+            fs::write(root.join("init.lua"), template.init_lua("sample")).unwrap();
+            fs::write(root.join("README.md"), template.readme("sample")).unwrap();
+            fs::write(root.join("tests/smoke.lua"), template.test_lua("sample")).unwrap();
+            plugin_certify(&[root.display().to_string()]).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        }
+    }
+
+    #[test]
+    fn post_init_files_run_in_order_before_tests_and_report_preview_errors() {
+        let root = fixture_plugin("post_init_order", "1.0.0", &[], &[]);
+        let after = root.join("after/plugin");
+        fs::create_dir_all(after.join("nested")).unwrap();
+        fs::write(
+            after.join("nested/ignored.lua"),
+            "error('not a bootstrap script')",
+        )
+        .unwrap();
+        fs::write(
+            root.join("init.lua"),
+            "assert(type(leviathan.ui.region.list()) == 'table'); order = 'init'",
+        )
+        .unwrap();
+        fs::write(
+            after.join("03.lua"),
+            "order = order .. '3'; leviathan.command.create('sample.last', {run=function() end})",
+        )
+        .unwrap();
+        fs::write(after.join("01.lua"), "order = order .. '1'").unwrap();
+        fs::write(root.join("tests/smoke.lua"), "assert(order == 'init13')").unwrap();
+        run_lua_smoke_tests(&root).unwrap();
+        fs::write(after.join("02.lua"), "error('bootstrap failed')").unwrap();
+        assert!(run_lua_smoke_tests(&root)
+            .unwrap_err()
+            .to_string()
+            .contains("bootstrap failed"));
+        let preview = run_preview(&root, default_context()).unwrap();
+        assert_eq!(preview["commands"][0]["name"], "sample.last");
+        assert!(preview["diagnostics"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("02.lua"));
+        assert!(assert_preview_clean(&preview).is_err());
+        remove_fixture(root);
+    }
+
+    #[test]
+    fn failed_install_keeps_the_previous_plugin_and_lockfile() {
+        let source = fixture_plugin("install_transaction", "1.0.0", &[], &[]);
+        let package = build_package(&source).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let plugins = temp.path().join("plugins");
+        let lockfile = plugins.join("plugins.lock");
+        let archive = temp.path().join("fixture.glplugin");
+        install_package(&package, &plugins, false, &lockfile, &archive, None).unwrap();
+        let initial_lock = fs::read(&lockfile).unwrap();
+        let sentinel = plugins.join("install_transaction/local.txt");
+        fs::write(&sentinel, "prior installation").unwrap();
+        let mut incomplete = build_package(&source).unwrap();
+        incomplete.files.last_mut().unwrap().content_base64 = "!".into();
+        assert!(install_package(&incomplete, &plugins, true, &lockfile, &archive, None).is_err());
+        assert_eq!(fs::read(&lockfile).unwrap(), initial_lock);
+        fs::write(&lockfile, "bad = [").unwrap();
+        assert!(install_package(&package, &plugins, true, &lockfile, &archive, None).is_err());
+        assert_eq!(fs::read(&lockfile).unwrap(), b"bad = [");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"prior installation");
+        fs::write(&lockfile, initial_lock).unwrap();
+        install_package(&package, &plugins, true, &lockfile, &archive, None).unwrap();
+        assert!(!sentinel.exists());
+        remove_fixture(source);
+    }
 
     #[test]
     fn root_checksum_changes_when_file_checksum_changes() {
