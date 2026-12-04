@@ -344,11 +344,13 @@ pub(super) fn confirm_delete_branch_all(
     let Some(ctx) = ctx else {
         return DialogDispatch::Task(Task::none());
     };
-    let Some(branch_name) = manager
-        .toolbar_dialog
-        .as_ref()
-        .and_then(delete_branch::branch_name)
-    else {
+    let Some(dialog) = manager.toolbar_dialog.as_ref() else {
+        return DialogDispatch::Task(Task::none());
+    };
+    let (Some(branch_name), Some(remote_ref)) = (
+        delete_branch::branch_name(dialog),
+        delete_branch::selected_remote(dialog).map(str::to_owned),
+    ) else {
         return DialogDispatch::Task(Task::none());
     };
     let Some(operation_id) = ctx.operations.begin_write() else {
@@ -364,7 +366,7 @@ pub(super) fn confirm_delete_branch_all(
     let task = Task::perform(
         git_write_work(move || {
             repository
-                .delete_branch_all(&delete_branch_name)
+                .delete_branch_pair(&delete_branch_name, &remote_ref)
                 .map(|s| presenter.project_loaded(s))
         }),
         move |result| {

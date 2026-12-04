@@ -56,7 +56,9 @@ pub(super) fn load_refs(service: &GitService) -> Vec<RepoRef> {
         for branch_result in branches.flatten() {
             let (branch, _) = branch_result;
             let full_name = match branch.name() {
-                Ok(Some(name)) if !name.ends_with("/HEAD") => name.to_string(),
+                Ok(Some(name)) if branch.get().symbolic_target_bytes().is_none() => {
+                    name.to_string()
+                }
                 _ => continue,
             };
             let target_hash = match branch.get().peel_to_commit() {
@@ -99,7 +101,10 @@ pub(super) fn load_refs(service: &GitService) -> Vec<RepoRef> {
         };
 
         refs.push(RepoRef {
-            name: full_name.trim_start_matches("refs/tags/").to_string(),
+            name: full_name
+                .strip_prefix("refs/tags/")
+                .unwrap_or(&full_name)
+                .to_string(),
             kind: RepoRefKind::Tag,
             target_hash,
             remote_name: None,

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use super::helpers::{command_dir, wrap_git2_error};
 use super::process::spawn_git_command_with_timeout;
@@ -43,10 +43,15 @@ pub(super) fn push_tag(
     tag_name: &str,
 ) -> Result<(), GitError> {
     let repo_dir = command_dir(&service.repo)?;
-    let refspec = format!("refs/tags/{0}:refs/tags/{0}", tag_name);
+    let tag_ref = format!("refs/tags/{tag_name}");
+    let id = service
+        .repo
+        .refname_to_id(&tag_ref)
+        .map_err(|e| wrap_git2_error("resolve tag to push", e))?;
+    let refspec = format!("{id}:{tag_ref}");
     let output = spawn_git_command_with_timeout(
         &repo_dir,
-        &["push", remote_name, &refspec],
+        &["push", "--", remote_name, &refspec],
         "push tag",
         PUSH_TAG_TIMEOUT,
     )?;
@@ -70,7 +75,7 @@ pub(super) fn delete_remote_tag(
     let refspec = format!(":refs/tags/{}", tag_name);
     let output = spawn_git_command_with_timeout(
         &repo_dir,
-        &["push", remote_name, &refspec],
+        &["push", "--", remote_name, &refspec],
         "push delete tag",
         PUSH_TAG_TIMEOUT,
     )?;
@@ -85,42 +90,64 @@ pub(super) fn delete_remote_tag(
     Ok(())
 }
 
-/// Run `git ls-remote --tags <remote>` and return the set of tag short-names
-/// present on that remote. Network call.
+/// Tags present on any push destination and those present on every one.
+#[derive(Clone, Debug, Default)]
+pub struct RemoteTags {
+    pub present: BTreeSet<String>,
+    pub complete: BTreeSet<String>,
+}
+
 pub(super) fn list_remote_tags(
     service: &GitService,
     remote_name: &str,
-) -> Result<Vec<String>, GitError> {
-    let repo_dir = command_dir(&service.repo)?;
-    let output = spawn_git_command_with_timeout(
-        &repo_dir,
-        &["ls-remote", "--tags", remote_name],
-        "ls-remote --tags",
+) -> Result<RemoteTags, GitError> {
+    let dir = command_dir(&service.repo)?;
+    let urls = spawn_git_command_with_timeout(
+        &dir,
+        &["remote", "get-url", "--push", "--all", "--", remote_name],
+        "resolve tag push destinations",
         LIST_REMOTE_TAGS_TIMEOUT,
     )?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(GitError::Other(if stderr.is_empty() {
-            "git ls-remote failed".to_string()
-        } else {
-            stderr
-        }));
+    if !urls.status.success() {
+        return Err(GitError::Other(super::helpers::process_output_detail(
+            &urls,
+        )));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut names = Vec::new();
-    for line in stdout.lines() {
-        // <hash>\trefs/tags/<name>[^{}]
-        let Some((_hash, refname)) = line.split_once('\t') else {
-            continue;
-        };
-        let name = refname.trim_start_matches("refs/tags/");
-        let name = name.trim_end_matches("^{}");
-        if name.is_empty() {
-            continue;
+    let urls = std::str::from_utf8(&urls.stdout)
+        .map_err(|_| GitError::Other("tag destination URL is not UTF-8".into()))?;
+    let mut result = RemoteTags::default();
+    for (i, url) in urls
+        .lines()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .enumerate()
+    {
+        let output = spawn_git_command_with_timeout(
+            &dir,
+            &["ls-remote", "--refs", "--tags", "--", url],
+            "ls-remote --tags",
+            LIST_REMOTE_TAGS_TIMEOUT,
+        )?;
+        if !output.status.success() {
+            return Err(GitError::Other(super::helpers::process_output_detail(
+                &output,
+            )));
         }
-        names.push(name.to_string());
+        let tags = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                line.split_once('\t')?
+                    .1
+                    .strip_prefix("refs/tags/")
+                    .map(str::to_owned)
+            })
+            .collect::<BTreeSet<_>>();
+        if i == 0 {
+            result.complete = tags.clone();
+        } else {
+            result.complete.retain(|tag| tags.contains(tag));
+        }
+        result.present.extend(tags);
     }
-    names.sort();
-    names.dedup();
-    Ok(names)
+    Ok(result)
 }

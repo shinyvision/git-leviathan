@@ -847,15 +847,24 @@ fn push_tag(args: &Value) -> Result<CoreCommandAction, String> {
     })
 }
 
+fn selected_remote_ref(args: &Value, remote: Option<&str>, branch: &str) -> Option<String> {
+    if let Some(name) = string_arg(args, "remote_ref") {
+        return Some(
+            name.strip_prefix("refs/remotes/")
+                .unwrap_or(&name)
+                .to_owned(),
+        );
+    }
+    remote
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| format!("{name}/{}", branch.trim()))
+}
+
 fn delete_branch(args: &Value) -> Result<CoreCommandAction, String> {
     let remote_name = string_arg(args, "remote_name");
     let branch_name = required_string_arg(args, "name")?;
-    let remote_ref = string_arg(args, "remote_ref").or_else(|| {
-        remote_name
-            .as_ref()
-            .filter(|remote| !remote.trim().is_empty())
-            .map(|remote| format!("{}/{}", remote.trim(), branch_name.trim()))
-    });
+    let remote_ref = selected_remote_ref(args, remote_name.as_deref(), &branch_name);
     Ok(repository(RepositoryMessage::Center(
         CenterAction::BranchDeleteRequested {
             branch_name,
@@ -878,12 +887,7 @@ fn delete_branch_local_direct(args: &Value) -> Result<CoreCommandAction, String>
 fn delete_branch_remote_direct(args: &Value) -> Result<CoreCommandAction, String> {
     let remote_name = string_arg(args, "remote_name");
     let branch_name = required_string_arg(args, "name")?;
-    let remote_ref = string_arg(args, "remote_ref").or_else(|| {
-        remote_name
-            .as_ref()
-            .filter(|remote| !remote.trim().is_empty())
-            .map(|remote| format!("{}/{}", remote.trim(), branch_name.trim()))
-    });
+    let remote_ref = selected_remote_ref(args, remote_name.as_deref(), &branch_name);
     Ok(repository(RepositoryMessage::DeleteBranchDirect {
         branch_name,
         is_remote: true,
@@ -900,12 +904,7 @@ fn delete_branch_local_and_remote_direct(args: &Value) -> Result<CoreCommandActi
 fn rename_branch(args: &Value) -> Result<CoreCommandAction, String> {
     let remote_name = string_arg(args, "remote_name");
     let branch_name = required_string_arg(args, "name")?;
-    let remote_ref = string_arg(args, "remote_ref").or_else(|| {
-        remote_name
-            .as_ref()
-            .filter(|remote| !remote.trim().is_empty())
-            .map(|remote| format!("{}/{}", remote.trim(), branch_name.trim()))
-    });
+    let remote_ref = selected_remote_ref(args, remote_name.as_deref(), &branch_name);
     Ok(repository(RepositoryMessage::Center(
         CenterAction::BranchRenameRequested {
             branch_name,

@@ -240,7 +240,7 @@ pub(super) fn update(
                 eligible_tag_push_remote_names(
                     ctx.data.snapshot.remote_names(),
                     default_remote_name.as_deref(),
-                    &tag_remote_names,
+                    &ctx.repository.fully_pushed_tag_remotes(&branch_name),
                 )
             } else {
                 Vec::new()

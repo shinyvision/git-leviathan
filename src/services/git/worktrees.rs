@@ -113,10 +113,25 @@ pub(super) fn add_worktree(
     new_branch_name: Option<&str>,
     ref_to_checkout: &str,
 ) -> Result<(), GitError> {
-    let object = service
-        .repo
-        .revparse_single(ref_to_checkout)
-        .map_err(|e| wrap_git2_error(&format!("resolve ref '{ref_to_checkout}'"), e))?;
+    let explicit = ref_to_checkout.starts_with("refs/");
+    let resolve = |prefix: &str| {
+        service
+            .repo
+            .find_reference(&format!("{prefix}/{ref_to_checkout}"))
+            .ok()
+    };
+    // Short branch inputs remain supported by existing callers. The picker
+    // supplies fully qualified refs so a tag or a second branch cannot win.
+    let reference = if explicit {
+        service.repo.find_reference(ref_to_checkout).ok()
+    } else {
+        resolve("refs/heads").or_else(|| resolve("refs/remotes"))
+    };
+    let object = match &reference {
+        Some(reference) => reference.peel(git2::ObjectType::Commit),
+        None => service.repo.revparse_single(ref_to_checkout),
+    }
+    .map_err(|e| wrap_git2_error(&format!("resolve ref '{ref_to_checkout}'"), e))?;
     let commit = object
         .peel_to_commit()
         .map_err(|e| wrap_git2_error(&format!("peel '{ref_to_checkout}' to commit"), e))?;
@@ -152,7 +167,11 @@ pub(super) fn add_worktree(
         })?;
     }
 
-    let branch = new_branch_name.unwrap_or(ref_to_checkout);
+    let branch = new_branch_name.unwrap_or_else(|| {
+        ref_to_checkout
+            .strip_prefix("refs/heads/")
+            .unwrap_or(ref_to_checkout)
+    });
     let create = match service.repo.find_branch(branch, git2::BranchType::Local) {
         Ok(_) => false,
         Err(e) if e.code() == git2::ErrorCode::NotFound && new_branch_name.is_some() => true,
@@ -181,18 +200,18 @@ pub(super) fn add_worktree(
         return Err(GitError::Other(process_output_detail(&output)));
     }
 
-    if create
-        && service
-            .repo
-            .find_reference(&format!("refs/remotes/{ref_to_checkout}"))
-            .is_ok()
+    if let Some(upstream) = reference
+        .as_ref()
+        .and_then(|r| r.name())
+        .and_then(|name| name.strip_prefix("refs/remotes/"))
+        .filter(|_| create)
     {
         let mut branch = service
             .repo
             .find_branch(branch, git2::BranchType::Local)
             .map_err(|e| wrap_git2_error("find new worktree branch", e))?;
         branch
-            .set_upstream(Some(ref_to_checkout))
+            .set_upstream(Some(upstream))
             .map_err(|e| wrap_git2_error("set worktree upstream", e))?;
     }
 
@@ -453,6 +472,35 @@ mod tests {
         assert!(repo
             .find_branch("feature-x", git2::BranchType::Local)
             .is_ok());
+    }
+
+    #[test]
+    fn new_worktree_uses_the_selected_branch_when_a_tag_has_the_same_name() {
+        let (temp, repo) = init_test_repo("branch_tag_worktree");
+        let old = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.tag_lightweight("release", old.as_object(), false)
+            .unwrap();
+        crate::services::test_support::write_file(&temp.path, "tracked.txt", "new branch tip");
+        let tip = crate::services::test_support::commit_all(&repo, "new tip");
+        crate::services::test_support::create_branch(&repo, "release");
+        let service = GitService::open(temp.path_str()).unwrap();
+        let target = unique_wt_path("same_named_tag");
+        let _cleanup = CleanupDir(target.clone());
+        add_worktree(
+            &service,
+            &target,
+            Some("from-release"),
+            "refs/heads/release",
+        )
+        .unwrap();
+        assert_eq!(
+            git2::Repository::open(target)
+                .unwrap()
+                .head()
+                .unwrap()
+                .target(),
+            Some(tip)
+        );
     }
 
     #[test]

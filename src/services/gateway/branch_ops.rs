@@ -23,6 +23,7 @@ pub trait BranchOps: RepoRead {
         is_remote: bool,
         force: bool,
     ) -> Result<RepoSnapshot, GitError>;
+    fn delete_branch_pair(&self, branch: &str, remote: &str) -> Result<RepoSnapshot, GitError>;
     fn delete_branch_all(&self, branch_name: &str) -> Result<RepoSnapshot, GitError>;
     fn rename_branch(
         &self,

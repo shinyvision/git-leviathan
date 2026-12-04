@@ -113,6 +113,22 @@ pub fn branch_display_rows(labels: &[BranchLabel]) -> Vec<BranchDisplayRow> {
         let Some(upstream_ref) = row_upstreams[local_idx].clone() else {
             continue;
         };
+        // A same-name pill can include refs from several remotes. Its
+        // remote actions belong to the local branch's configured upstream.
+        if let Some(label) = labels.iter().find(|label| {
+            label.kind == BranchLabelKind::Remote
+                && label.name == rows[local_idx].name
+                && label.remote_name.as_deref().is_some_and(|remote| {
+                    upstream_ref
+                        .strip_prefix(remote)
+                        .and_then(|tail| tail.strip_prefix('/'))
+                        == Some(label.name.as_str())
+                })
+        }) {
+            rows[local_idx].remote_name = label.remote_name.clone();
+            rows[local_idx].remote_branch_name = Some(label.name.clone());
+            continue;
+        }
         let Some(remote_idx) = rows.iter().position(|row| {
             !row.is_tag
                 && !row.has_local
@@ -197,6 +213,19 @@ mod tests {
         assert_eq!(rows[0].name, "feature/foo");
         assert!(!rows[0].has_local);
         assert!(rows[0].has_remote);
+    }
+
+    #[test]
+    fn combined_branch_row_targets_the_tracking_remote_at_a_shared_tip() {
+        let mut local = label("topic", BranchLabelKind::Local);
+        local.upstream_ref = Some("origin/topic".into());
+        let mut fork = label("topic", BranchLabelKind::Remote);
+        fork.remote_name = Some("fork".into());
+        let mut origin = label("topic", BranchLabelKind::Remote);
+        origin.remote_name = Some("origin".into());
+        let rows = branch_display_rows(&[fork, local, origin]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].remote_name.as_deref(), Some("origin"));
     }
 
     #[test]

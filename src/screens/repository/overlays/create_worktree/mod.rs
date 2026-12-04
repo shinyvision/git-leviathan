@@ -29,17 +29,11 @@ pub enum RefChoice {
 }
 
 impl RefChoice {
-    pub(crate) fn display(&self) -> String {
-        match self {
-            Self::LocalBranch(name) => name.clone(),
-            Self::RemoteBranch { remote, branch } => format!("{remote}/{branch}"),
-        }
-    }
-
     pub(crate) fn git_ref(&self) -> String {
-        // Reuses the display form: local branches are looked up by short name,
-        // remote-tracking branches by "<remote>/<branch>".
-        self.display()
+        match self {
+            Self::LocalBranch(name) => format!("refs/heads/{name}"),
+            Self::RemoteBranch { remote, branch } => format!("refs/remotes/{remote}/{branch}"),
+        }
     }
 }
 

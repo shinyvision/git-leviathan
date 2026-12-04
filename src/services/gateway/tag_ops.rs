@@ -12,6 +12,8 @@ pub trait TagOps: RepoRead {
         remote_name: &str,
         tag_name: &str,
     ) -> Result<RepoSnapshot, GitError>;
-    /// Remotes known (from most recent fetch) to hold the named tag.
+    /// Remotes where every configured push destination holds the tag.
+    fn fully_pushed_tag_remotes(&self, tag_name: &str) -> Vec<String>;
+    /// Remotes where at least one push destination holds the tag.
     fn tag_remotes_for(&self, tag_name: &str) -> Vec<String>;
 }

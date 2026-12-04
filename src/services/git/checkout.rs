@@ -243,27 +243,46 @@ pub(super) fn rename_branch(
 pub(super) fn delete_branch_all(
     service: &mut GitService,
     branch_name: &str,
+    selected_remote: Option<&str>,
 ) -> Result<(), GitError> {
     let branch_name = branch_name.trim();
     if branch_name.is_empty() {
         return Err(GitError::EmptyBranchName);
     }
-
+    let repo = &service.repo;
+    let local_ref = format!("refs/heads/{branch_name}");
+    let mut local = find_branch_or(repo, branch_name, BranchType::Local)?;
     if current_branch_name(service).as_deref() == Some(branch_name) {
-        return Err(GitError::CantDeleteHead(branch_name.to_string()));
+        return Err(GitError::CantDeleteHead(branch_name.to_owned()));
     }
-
     ensure_branch_not_in_other_worktree(service, branch_name)?;
-    for remote_ref in matching_remote_branch_refs(service, branch_name)? {
+    let upstream = repo.branch_upstream_name(&local_ref).ok();
+    let target = match selected_remote
+        .or_else(|| upstream.as_ref()?.as_str()?.strip_prefix("refs/remotes/"))
+    {
+        Some(exact) => Some(
+            resolve_exact_remote_ref(service, exact)?
+                .ok_or_else(|| GitError::RemoteBranchNotFound(exact.to_owned()))?
+                .0,
+        ),
+        None => {
+            let mut candidates = matching_remote_branch_refs(service, branch_name)?;
+            if candidates.len() > 1 {
+                return Err(GitError::Other(format!(
+                    "select a remote branch for '{branch_name}'; multiple remotes match"
+                )));
+            }
+            candidates.pop()
+        }
+    };
+    if let Some(remote_ref) = target {
         delete_remote_branch_ref(service, &remote_ref)?;
     }
-    if let Ok(mut branch) = service.repo.find_branch(branch_name, BranchType::Local) {
-        branch
-            .delete()
-            .map_err(|e| wrap_git2_error(&format!("delete local branch '{branch_name}'"), e))?;
-    }
-
-    Ok(())
+    // The branch handle carries the original target. libgit2 checks it
+    // again when deleting the ref and removes the branch's configuration.
+    local
+        .delete()
+        .map_err(|e| wrap_git2_error("delete local branch", e))
 }
 
 pub(super) fn checkout_branch(service: &mut GitService, branch_name: &str) -> Result<(), GitError> {
@@ -411,7 +430,9 @@ fn resolve_remote_branch_by_short_name(
         for branch_result in branches.flatten() {
             let (branch, _) = branch_result;
             let full_name = match branch.name() {
-                Ok(Some(name)) if !name.ends_with("/HEAD") => name.to_string(),
+                Ok(Some(name)) if branch.get().symbolic_target_bytes().is_none() => {
+                    name.to_string()
+                }
                 _ => continue,
             };
             let Some((_, short_name)) =
@@ -453,7 +474,7 @@ fn resolve_exact_remote_ref(
     service: &GitService,
     remote_ref: &str,
 ) -> Result<Option<(String, git2::Oid)>, GitError> {
-    if remote_ref.is_empty() || !remote_ref.contains('/') || remote_ref.ends_with("/HEAD") {
+    if remote_ref.is_empty() || !remote_ref.contains('/') {
         return Ok(None);
     }
 
@@ -468,6 +489,9 @@ fn resolve_exact_remote_ref(
         }
     };
 
+    if branch.get().symbolic_target_bytes().is_some() {
+        return Ok(None);
+    }
     let target_oid = branch.get().target().ok_or_else(|| {
         GitError::ReferenceBroken(format!("remote branch '{}' has no target", remote_ref))
     })?;
@@ -600,7 +624,7 @@ fn local_branches_tracking(
             .branch_upstream_name(name)
             .is_ok_and(|buf| buf.as_str() == Some(tracking_ref))
         {
-            locals.push(name.trim_start_matches("refs/heads/").to_owned());
+            locals.push(name.strip_prefix("refs/heads/").unwrap_or(name).to_owned());
         }
     }
     Ok(locals)
@@ -618,7 +642,9 @@ fn matching_remote_branch_refs(
             let (branch, _) =
                 branch_result.map_err(|e| wrap_git2_error("iterate remote branches", e))?;
             let full_name = match branch.name() {
-                Ok(Some(name)) if !name.ends_with("/HEAD") => name.to_string(),
+                Ok(Some(name)) if branch.get().symbolic_target_bytes().is_none() => {
+                    name.to_string()
+                }
                 _ => continue,
             };
 
@@ -665,7 +691,7 @@ fn remote_branch_destination(
     Ok(Some((remote_name.to_owned(), old_ref.to_owned())))
 }
 
-fn delete_remote_branch_ref(service: &mut GitService, remote_ref: &str) -> Result<(), GitError> {
+fn delete_remote_branch_ref(service: &GitService, remote_ref: &str) -> Result<(), GitError> {
     if let Some((remote, head_ref)) = remote_branch_destination(service, remote_ref)? {
         push_delete_remote_branch(service, &remote, &head_ref)?;
     }
@@ -753,10 +779,6 @@ fn checkout_tip(
         tx.set_target(&destination, target, None, operation)
             .map_err(|e| wrap_git2_error("prepare branch update", e))?;
     }
-    if current != Some(&destination) {
-        tx.set_symbolic_target("HEAD", &destination, None, operation)
-            .map_err(|e| wrap_git2_error("prepare checkout", e))?;
-    }
     let old = match repo.head() {
         Ok(head) => head.peel_to_commit().map(|commit| commit.id()),
         Err(e) if e.code() == git2::ErrorCode::UnbornBranch => {
@@ -766,6 +788,14 @@ fn checkout_tip(
     }
     .map_err(|e| wrap_git2_error("read previous checkout", e))?
     .to_string();
+    if current != Some(&destination) {
+        let previous = current
+            .and_then(|name| name.strip_prefix("refs/heads/"))
+            .unwrap_or(&old);
+        let message = format!("checkout: moving from {previous} to {branch}");
+        tx.set_symbolic_target("HEAD", &destination, None, &message)
+            .map_err(|e| wrap_git2_error("prepare checkout", e))?;
+    }
     let new = target.to_string();
     let dir = command_dir(repo)?;
     let update_tree = |from: &str, to: &str| -> Result<(), GitError> {

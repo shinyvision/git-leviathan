@@ -37,10 +37,13 @@ pub(crate) fn dialog(state: State) -> Dialog {
         closes_dialog: false,
         enabled: true,
     }];
-    if !state.is_remote && state.has_remote {
+    if !state.is_remote && state.has_remote && state.remote_ref.is_some() {
         buttons.push(DialogButton {
             id: DialogButtonId(CONFIRM_ALL_BUTTON_ID.into()),
-            text: "Delete local and remote".into(),
+            text: format!(
+                "Delete local and {}",
+                state.remote_ref.as_deref().unwrap_or_default()
+            ),
             style: DialogButtonStyle("danger".into()),
             keys: Vec::new(),
             closes_dialog: false,
@@ -100,6 +103,12 @@ pub(crate) fn is_remote(dialog: &Dialog) -> Option<bool> {
         return None;
     }
     dialog.data_value(DATA_IS_REMOTE)?.parse().ok()
+}
+
+pub(crate) fn selected_remote(dialog: &Dialog) -> Option<&str> {
+    dialog
+        .data_value(DATA_REMOTE_REF)
+        .filter(|name| !name.is_empty())
 }
 
 pub(crate) fn branch_ref(dialog: &Dialog) -> Option<String> {

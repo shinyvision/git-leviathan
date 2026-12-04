@@ -45,6 +45,7 @@ pub use notice::{take_git_notice_receiver, GitNotice};
 pub use process::{kill_running_fetch_processes, kill_running_git_processes};
 pub use push::{PushOutcome, PushTarget};
 pub use sequencer::SequencerAction;
+pub use tags::RemoteTags;
 
 pub const COMMIT_LOAD_LIMIT: usize = 500;
 
@@ -282,8 +283,12 @@ impl GitService {
         checkout::delete_branch(self, branch_name, is_remote, force)
     }
 
+    pub fn delete_branch_pair(&mut self, branch: &str, remote: &str) -> Result<(), GitError> {
+        checkout::delete_branch_all(self, branch, Some(remote))
+    }
+
     pub fn delete_branch_all(&mut self, branch_name: &str) -> Result<(), GitError> {
-        checkout::delete_branch_all(self, branch_name)
+        checkout::delete_branch_all(self, branch_name, None)
     }
 
     pub fn rename_branch(
@@ -558,7 +563,7 @@ impl GitService {
         tags::delete_remote_tag(self, remote_name, tag_name)
     }
 
-    pub fn list_remote_tags(&self, remote_name: &str) -> Result<Vec<String>, GitError> {
+    pub fn list_remote_tags(&self, remote_name: &str) -> Result<RemoteTags, GitError> {
         tags::list_remote_tags(self, remote_name)
     }
 
@@ -862,6 +867,103 @@ mod tests {
         assert!(bare.find_reference("refs/heads/review/topic").is_err());
         assert!(bare.find_reference("refs/heads/topic").is_ok());
         assert!(repo.find_reference("refs/remotes/origin/topic").is_err());
+    }
+
+    #[test]
+    fn combined_delete_uses_the_selected_remote_and_leaves_other_heads_intact() {
+        let (temp, repo) = init_test_repo("selected_branch_pair");
+        let (origin, bare) = init_bare_test_repo("selected_branch_server");
+        add_remote(&repo, "origin", origin.path_str());
+        create_branch(&repo, "review");
+        for dest in ["review", "topic"] {
+            push_refspec(&repo, "origin", &format!("HEAD:refs/heads/{dest}"));
+        }
+        fetch_remote(&repo, "origin");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        service
+            .delete_branch_pair("review", "origin/topic")
+            .unwrap();
+        assert!(bare.find_reference("refs/heads/review").is_ok());
+        assert!(bare.find_reference("refs/heads/topic").is_err());
+        assert!(repo.find_reference("refs/heads/review").is_err());
+    }
+
+    #[test]
+    fn remote_head_suffix_checks_out_and_records_the_previous_branch() {
+        let (temp, repo) = init_test_repo("head_suffix");
+        let previous = repo.head().unwrap().shorthand().unwrap().to_owned();
+        let (origin, _) = init_bare_test_repo("head_suffix_remote");
+        add_remote(&repo, "origin", origin.path_str());
+        push_refspec(&repo, "origin", "HEAD:refs/heads/department/HEAD");
+        fetch_remote(&repo, "origin");
+        repo.reference_symbolic(
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/department/HEAD",
+            true,
+            "remote default",
+        )
+        .unwrap();
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let refs = service.load_repo(20).refs;
+        assert!(refs.iter().any(|r| r.name == "department/HEAD"));
+        assert!(!refs.iter().any(|r| r.name == "HEAD"));
+        service
+            .checkout_remote_branch("refs/remotes/origin/department/HEAD")
+            .unwrap();
+        assert_eq!(repo.head().unwrap().shorthand(), Some("department/HEAD"));
+        let output =
+            super::process::spawn_git_command(temp.path_str(), &["switch", "-"], "switch back")
+                .unwrap();
+        assert!(output.status.success());
+        assert_eq!(repo.head().unwrap().shorthand(), Some(previous.as_str()));
+    }
+
+    #[test]
+    fn tag_inventory_uses_all_push_destinations_and_preserves_tag_names() {
+        let (temp, repo) = init_test_repo("tag_push_urls");
+        let (origin, _) = init_bare_test_repo("tag_fetch_server");
+        let (a, _) = init_bare_test_repo("tag_push_a");
+        let (b, _) = init_bare_test_repo("tag_push_b");
+        add_remote(&repo, "origin", origin.path_str());
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let tip = repo.head().unwrap().target().unwrap().to_string();
+        for tag in ["v1", "refs/tags/v1"] {
+            service.create_tag(tag, &tip).unwrap();
+        }
+        service.push_tag("origin", "v1").unwrap();
+        repo.remote_set_pushurl("origin", Some(a.path_str()))
+            .unwrap();
+        assert!(service
+            .list_remote_tags("origin")
+            .unwrap()
+            .present
+            .is_empty());
+        service.push_tag("origin", "refs/tags/v1").unwrap();
+        let output = super::process::spawn_git_command(
+            temp.path_str(),
+            &["config", "--add", "remote.origin.pushurl", b.path_str()],
+            "add second push URL",
+        )
+        .unwrap();
+        assert!(output.status.success());
+        let tags = service.list_remote_tags("origin").unwrap();
+        assert!(tags.present.contains("refs/tags/v1"));
+        assert!(tags.complete.is_empty());
+        service.push_tag("origin", "refs/tags/v1").unwrap();
+        assert!(service
+            .list_remote_tags("origin")
+            .unwrap()
+            .complete
+            .contains("refs/tags/v1"));
+        let nested = service
+            .load_repo(20)
+            .refs
+            .into_iter()
+            .find(|r| r.name == "refs/tags/v1")
+            .unwrap();
+        service.delete_tag(&nested.name).unwrap();
+        assert!(repo.find_reference("refs/tags/v1").is_ok());
+        assert!(repo.find_reference("refs/tags/refs/tags/v1").is_err());
     }
 
     #[test]

@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use crate::services::git::RemoteTags;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::services::{
@@ -26,10 +27,8 @@ pub type SharedRepositoryGateway = Arc<dyn Repository>;
 pub struct GitRepositoryGateway {
     repo_path: String,
     operation_lock: Arc<Mutex<()>>,
-    /// Cache of tag → set of remote names known to hold the tag. Populated by
-    /// `fetch_remotes` (via `git ls-remote --tags`) and mutated by `push_tag`
-    /// / `delete_remote_tag`. Empty until first fetch.
-    tag_remotes: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    /// Tag inventory for each remote's configured push destinations.
+    tag_remotes: Arc<Mutex<HashMap<String, RemoteTags>>>,
 }
 
 impl GitRepositoryGateway {
@@ -52,83 +51,53 @@ impl GitRepositoryGateway {
 
     pub(super) fn refresh_tag_remotes_cache(&self, service: &GitService) {
         let remotes = service.list_remotes();
-        let mut new_cache: HashMap<String, HashSet<String>> = HashMap::new();
-        for remote in &remotes {
-            match service.list_remote_tags(remote) {
-                Ok(tags) => {
-                    for tag in tags {
-                        new_cache.entry(tag).or_default().insert(remote.clone());
-                    }
-                }
-                Err(e) => {
-                    eprintln!("git_leviathan: ls-remote --tags {remote} failed: {e}");
-                }
-            }
-        }
         if let Ok(mut cache) = self.tag_remotes.lock() {
-            *cache = new_cache;
+            cache.retain(|name, _| remotes.contains(name));
+        }
+        for remote in remotes {
+            self.refresh_tag_remote_cache(service, &remote);
         }
     }
 
     pub(super) fn refresh_tag_remote_cache(&self, service: &GitService, remote_name: &str) {
-        let tags = service.list_remote_tags(remote_name);
+        match service.list_remote_tags(remote_name) {
+            Ok(tags) => {
+                if let Ok(mut cache) = self.tag_remotes.lock() {
+                    cache.insert(remote_name.to_owned(), tags);
+                }
+            }
+            Err(e) => eprintln!("git_leviathan: ls-remote --tags {remote_name} failed: {e}"),
+        }
+    }
 
+    fn set_tag_remote(&self, tag: &str, remote: &str, present: bool) {
         if let Ok(mut cache) = self.tag_remotes.lock() {
-            cache.retain(|_, remotes| {
-                remotes.remove(remote_name);
-                !remotes.is_empty()
-            });
-            match tags {
-                Ok(tags) => {
-                    for tag in tags {
-                        cache
-                            .entry(tag)
-                            .or_default()
-                            .insert(remote_name.to_string());
-                    }
-                }
-                Err(e) => {
-                    eprintln!("git_leviathan: ls-remote --tags {remote_name} failed: {e}");
-                }
+            let tags = cache.entry(remote.to_owned()).or_default();
+            if present {
+                tags.present.insert(tag.to_owned());
+                tags.complete.insert(tag.to_owned());
+            } else {
+                tags.present.remove(tag);
+                tags.complete.remove(tag);
             }
         }
     }
 
-    pub(super) fn add_tag_remote_to_cache(&self, tag_name: &str, remote_name: &str) {
-        if let Ok(mut cache) = self.tag_remotes.lock() {
-            cache
-                .entry(tag_name.to_string())
-                .or_default()
-                .insert(remote_name.to_string());
-        }
-    }
-
-    pub(super) fn remove_tag_remote_from_cache(&self, tag_name: &str, remote_name: &str) {
-        if let Ok(mut cache) = self.tag_remotes.lock() {
-            if let Some(set) = cache.get_mut(tag_name) {
-                set.remove(remote_name);
-                if set.is_empty() {
-                    cache.remove(tag_name);
-                }
-            }
-        }
-    }
-
-    pub(super) fn remove_tag_from_cache(&self, tag_name: &str) {
-        if let Ok(mut cache) = self.tag_remotes.lock() {
-            cache.remove(tag_name);
-        }
-    }
-
-    pub(super) fn tag_remotes_snapshot(&self, tag_name: &str) -> Vec<String> {
-        let cache = match self.tag_remotes.lock() {
-            Ok(cache) => cache,
-            Err(_) => return Vec::new(),
-        };
-        let Some(set) = cache.get(tag_name) else {
+    fn tag_remotes_snapshot(&self, tag: &str, all: bool) -> Vec<String> {
+        let Ok(cache) = self.tag_remotes.lock() else {
             return Vec::new();
         };
-        let mut names: Vec<String> = set.iter().cloned().collect();
+        let mut names: Vec<_> = cache
+            .iter()
+            .filter(|(_, tags)| {
+                if all {
+                    tags.complete.contains(tag)
+                } else {
+                    tags.present.contains(tag)
+                }
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
         names.sort();
         names
     }
@@ -323,6 +292,13 @@ impl BranchOps for GitRepositoryGateway {
     ) -> Result<RepoSnapshot, GitError> {
         self.with_service(|service| {
             service.delete_branch(branch_name, is_remote, force)?;
+            Ok(service.load_repo(COMMIT_LOAD_LIMIT))
+        })
+    }
+
+    fn delete_branch_pair(&self, branch: &str, remote: &str) -> Result<RepoSnapshot, GitError> {
+        self.with_service(|service| {
+            service.delete_branch_pair(branch, remote)?;
             Ok(service.load_repo(COMMIT_LOAD_LIMIT))
         })
     }
@@ -728,11 +704,8 @@ impl TagOps for GitRepositoryGateway {
     }
 
     fn delete_tag(&self, tag_name: &str) -> Result<RepoSnapshot, GitError> {
-        let this = self.clone();
-        let tag = tag_name.to_string();
-        self.with_service(move |service| {
-            service.delete_tag(&tag)?;
-            this.remove_tag_from_cache(&tag);
+        self.with_service(|service| {
+            service.delete_tag(tag_name)?;
             Ok(service.load_repo(COMMIT_LOAD_LIMIT))
         })
     }
@@ -743,7 +716,7 @@ impl TagOps for GitRepositoryGateway {
         let tag = tag_name.to_string();
         self.with_service(move |service| {
             service.push_tag(&remote, &tag)?;
-            this.add_tag_remote_to_cache(&tag, &remote);
+            this.set_tag_remote(&tag, &remote, true);
             Ok(service.load_repo(COMMIT_LOAD_LIMIT))
         })
     }
@@ -758,13 +731,17 @@ impl TagOps for GitRepositoryGateway {
         let tag = tag_name.to_string();
         self.with_service(move |service| {
             service.delete_remote_tag(&remote, &tag)?;
-            this.remove_tag_remote_from_cache(&tag, &remote);
+            this.set_tag_remote(&tag, &remote, false);
             Ok(service.load_repo(COMMIT_LOAD_LIMIT))
         })
     }
 
     fn tag_remotes_for(&self, tag_name: &str) -> Vec<String> {
-        self.tag_remotes_snapshot(tag_name)
+        self.tag_remotes_snapshot(tag_name, false)
+    }
+
+    fn fully_pushed_tag_remotes(&self, tag_name: &str) -> Vec<String> {
+        self.tag_remotes_snapshot(tag_name, true)
     }
 }
 
