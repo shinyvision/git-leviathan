@@ -361,9 +361,8 @@ where
             renderer::Quad {
                 bounds,
                 border: Border {
-                    color: self.style.border_color,
-                    width: self.style.border_width,
                     radius: self.style.border_radius.into(),
+                    ..Border::default()
                 },
                 shadow: self.style.shadow.unwrap_or_default(),
                 ..renderer::Quad::default()
@@ -423,6 +422,21 @@ where
                 &clipped_viewport,
             );
         }
+
+        // Full-width row backgrounds reach the edge of the panel.
+        // Paint the outline last so they cannot cover it.
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds,
+                border: Border {
+                    color: self.style.border_color,
+                    width: self.style.border_width,
+                    radius: self.style.border_radius.into(),
+                },
+                ..renderer::Quad::default()
+            },
+            Background::Color(Color::TRANSPARENT),
+        );
     }
 }
 

@@ -1,27 +1,16 @@
 //! Floating popout panel listing every `BranchDisplayRow` for a commit.
 //! Thin wrapper over `widgets::list::HoverableList`.
-use iced::{
-    border,
-    widget::{row, text},
-    Color, Element, Length, Theme,
-};
+use iced::{border, Color, Element};
 
-use crate::assets;
 use crate::message::Message;
 use crate::theme;
 use crate::view_model::BranchDisplayRow;
 use crate::widgets::list::{HoverableList, HoverableListItem, HoverableListStyle};
 use crate::widgets::palette;
-use crate::widgets::shared::horizontal_space;
 
-use super::cell::{branch_checkout_message, branch_context_menu_message, branch_row_icons};
-use super::layout::{
-    display_name, BRANCH_POPOUT_ICON_SIZE, BRANCH_POPOUT_ROW_PADDING_X, BRANCH_STACK_BADGE_COVER_W,
-};
+use super::cell::{branch_checkout_message, branch_context_menu_message, branch_label_row};
+use super::layout::{display_name, BRANCH_STACK_BADGE_COVER_W, PILL_HEIGHT};
 use super::BRANCH_POPOUT_RADIUS;
-
-/// Height of popout rows — matches inline label pill height (5px + 11px + 5px + 1px + 1px).
-const BRANCH_POPOUT_ROW_H: f32 = 24.0;
 
 // ─── Row colors ───────────────────────────────────────────────────────────────
 
@@ -58,52 +47,6 @@ fn branch_popout_row_radius(index: usize, row_count: usize) -> border::Radius {
     }
 }
 
-// ─── Row content ──────────────────────────────────────────────────────────────
-
-fn branch_popout_icons(row: &BranchDisplayRow, color: Color) -> Vec<Element<'static, Message>> {
-    branch_row_icons(
-        row,
-        color,
-        BRANCH_POPOUT_ICON_SIZE,
-        BRANCH_POPOUT_ICON_SIZE,
-        BRANCH_POPOUT_ICON_SIZE,
-    )
-}
-
-fn branch_popout_row_content(
-    row_data: &BranchDisplayRow,
-    trailing_cover_w: f32,
-    max_name_len: usize,
-) -> Element<'static, Message> {
-    let color = branch_popout_text_color(row_data);
-    let mut items: Vec<Element<Message>> = Vec::new();
-
-    if row_data.is_current && !row_data.is_tag {
-        items.push(assets::icon(assets::CHECK, BRANCH_POPOUT_ICON_SIZE, color));
-    }
-
-    items.push(
-        text(display_name(&row_data.name, max_name_len))
-            .size(theme::FONT_SM)
-            .style(move |_: &Theme| text::Style { color: Some(color) })
-            .into(),
-    );
-    items.extend(branch_popout_icons(row_data, color));
-
-    if trailing_cover_w > 0.0 {
-        items.push(
-            horizontal_space()
-                .width(Length::Fixed(trailing_cover_w))
-                .into(),
-        );
-    }
-
-    row(items)
-        .spacing(6)
-        .align_y(iced::Alignment::Center)
-        .into()
-}
-
 // ─── The popout panel ─────────────────────────────────────────────────────────
 
 /// A floating panel containing one row per `BranchDisplayRow`.
@@ -124,14 +67,15 @@ pub fn branch_popout_panel(
         .iter()
         .enumerate()
         .map(|(idx, row_data)| {
-            let content = branch_popout_row_content(
+            let content = branch_label_row(
                 row_data,
+                display_name(&row_data.name, max_name_len),
                 if idx == 0 && row_count > 1 {
                     BRANCH_STACK_BADGE_COVER_W
                 } else {
                     0.0
                 },
-                max_name_len,
+                branch_popout_text_color(row_data),
             );
             let base_bg = branch_popout_base_background(row_data);
             // Current branch always paints at full intensity (matches the pill
@@ -142,7 +86,7 @@ pub fn branch_popout_panel(
                 inactive_popout_row_background(base_bg)
             };
             HoverableListItem {
-                content,
+                content: content.into(),
                 on_press: branch_checkout_message(row_data),
                 on_right_press: branch_context_menu_message(row_data),
                 on_hover_enter: None,
@@ -155,10 +99,10 @@ pub fn branch_popout_panel(
         .collect();
 
     let style = HoverableListStyle {
-        row_height: BRANCH_POPOUT_ROW_H,
+        row_height: PILL_HEIGHT,
         row_spacing: 0.0,
         outer_padding: 0.0,
-        row_padding_x: BRANCH_POPOUT_ROW_PADDING_X,
+        row_padding_x: 0.0,
         border_color,
         border_radius: BRANCH_POPOUT_RADIUS,
         border_width: 1.0,

@@ -4,8 +4,9 @@ use crate::theme;
 use crate::utils::truncate;
 use crate::view_model::BranchDisplayRow;
 
-/// Horizontal padding inside a pill (left + right: [5, 10] = 20px total).
-pub(super) const PILL_PADDING_X: f32 = 20.0;
+pub(super) const CELL_PADDING_Y: f32 = 5.0;
+pub(super) const PILL_HEIGHT: f32 = theme::ROW_H - 2.0 * CELL_PADDING_Y;
+pub(super) const PILL_PADDING_X: f32 = 10.0;
 /// Spacing between elements inside a pill row.
 pub(super) const PILL_ELEMENT_SPACING: f32 = 6.0;
 /// Spacing between pills in the outer row.
@@ -15,8 +16,6 @@ pub(super) const BRANCH_STACK_BADGE_COVER_W: f32 = 22.0;
 pub(super) const BRANCH_LABEL_ICON_SIZE: f32 = 12.0;
 pub(super) const BRANCH_LABEL_LAPTOP_ICON_SIZE: f32 = 12.0;
 pub(super) const BRANCH_LABEL_CLOUD_ICON_SIZE: f32 = 12.0;
-pub(super) const BRANCH_POPOUT_ICON_SIZE: f32 = 12.0;
-pub(super) const BRANCH_POPOUT_ROW_PADDING_X: f32 = 10.0;
 
 /// Width of one icon inside a pill (icon size + spacing to next element).
 pub(super) fn icon_slot_width() -> f32 {
@@ -61,7 +60,7 @@ pub(super) fn calculate_text_width(
         0.0
     } + num_trailing_icons as f32 * icon_slot_width();
 
-    (pill_budget - PILL_PADDING_X - icons_width).max(0.0)
+    (pill_budget - 2.0 * PILL_PADDING_X - icons_width).max(0.0)
 }
 
 /// Returns the pixel width of the overflow badge ("+N" pill).

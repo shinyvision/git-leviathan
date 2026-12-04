@@ -1,7 +1,7 @@
 //! Branch-label cell: in-row pill rendering + mouse wiring.
 use iced::{
     border, mouse,
-    widget::{button, container, row, text, MouseArea},
+    widget::{button, container, row, text, Container, MouseArea},
     Border, Color, Element, Length, Padding, Theme,
 };
 
@@ -17,7 +17,7 @@ use crate::widgets::ROW_H;
 use super::layout::{
     calculate_text_width, count_trailing_icons, display_name_for_width,
     BRANCH_LABEL_CLOUD_ICON_SIZE, BRANCH_LABEL_ICON_SIZE, BRANCH_LABEL_LAPTOP_ICON_SIZE,
-    PILL_ROW_SPACING,
+    CELL_PADDING_Y, PILL_ELEMENT_SPACING, PILL_HEIGHT, PILL_PADDING_X, PILL_ROW_SPACING,
 };
 use super::{remote_ref_name, BRANCH_LABEL_INSET_X, BRANCH_POPOUT_RADIUS};
 
@@ -67,17 +67,11 @@ fn branch_stack_text_color(row: &BranchDisplayRow) -> Color {
 
 // ─── Icon composition ─────────────────────────────────────────────────────────
 
-pub(super) fn branch_row_icons(
-    row: &BranchDisplayRow,
-    color: Color,
-    tag_or_fallback_size: f32,
-    laptop_size: f32,
-    cloud_size: f32,
-) -> Vec<Element<'static, Message>> {
+fn branch_stack_icons(row: &BranchDisplayRow, color: Color) -> Vec<Element<'static, Message>> {
     let mut icons = Vec::new();
 
     if row.is_tag {
-        icons.push(assets::icon(assets::TAG, tag_or_fallback_size, color));
+        icons.push(assets::icon(assets::TAG, BRANCH_LABEL_ICON_SIZE, color));
         return icons;
     }
 
@@ -87,57 +81,51 @@ pub(super) fn branch_row_icons(
         } else {
             assets::LAPTOP
         };
-        icons.push(assets::icon(icon_data, laptop_size, color));
+        icons.push(assets::icon(
+            icon_data,
+            BRANCH_LABEL_LAPTOP_ICON_SIZE,
+            color,
+        ));
     }
     if row.has_remote {
-        icons.push(assets::icon(assets::CLOUD, cloud_size, color));
+        icons.push(assets::icon(
+            assets::CLOUD,
+            BRANCH_LABEL_CLOUD_ICON_SIZE,
+            color,
+        ));
     }
     if icons.is_empty() && !row.is_current {
-        icons.push(assets::icon(assets::BRANCH, tag_or_fallback_size, color));
+        icons.push(assets::icon(assets::BRANCH, BRANCH_LABEL_ICON_SIZE, color));
     }
 
     icons
 }
 
-fn branch_stack_icons(row: &BranchDisplayRow, color: Color) -> Vec<Element<'static, Message>> {
-    branch_row_icons(
-        row,
-        color,
-        BRANCH_LABEL_ICON_SIZE,
-        BRANCH_LABEL_LAPTOP_ICON_SIZE,
-        BRANCH_LABEL_CLOUD_ICON_SIZE,
-    )
-}
-
 // ─── Row content (text + icons) ───────────────────────────────────────────────
 
-fn branch_row_content_exact_inner(
+/// Both the inline pill and its expanded row lay out their text and icons here.
+pub(super) fn branch_label_row(
     row_data: &BranchDisplayRow,
+    display_text: String,
     trailing_cover_w: f32,
-    max_text_width: f32,
-    text_color: Color,
-    icon_color: Color,
-) -> Element<'static, Message> {
+    color: Color,
+) -> Container<'static, Message> {
     let mut items: Vec<Element<Message>> = Vec::new();
 
     if row_data.is_current && !row_data.is_tag {
-        items.push(assets::icon(
-            assets::CHECK,
-            BRANCH_LABEL_ICON_SIZE,
-            icon_color,
-        ));
+        items.push(assets::icon(assets::CHECK, BRANCH_LABEL_ICON_SIZE, color));
     }
 
-    let display_text = display_name_for_width(&row_data.name, max_text_width);
     items.push(
         text(display_text)
             .size(theme::FONT_SM)
-            .style(move |_: &Theme| text::Style {
-                color: Some(text_color),
-            })
+            // The ellipsis makes even an ASCII name non-ASCII. Match the
+            // shaping used to measure the name in both display states.
+            .shaping(text::Shaping::Advanced)
+            .style(move |_: &Theme| text::Style { color: Some(color) })
             .into(),
     );
-    items.extend(branch_stack_icons(row_data, icon_color));
+    items.extend(branch_stack_icons(row_data, color));
 
     if trailing_cover_w > 0.0 {
         items.push(
@@ -147,19 +135,13 @@ fn branch_row_content_exact_inner(
         );
     }
 
-    row(items)
-        .spacing(6)
-        .align_y(iced::Alignment::Center)
-        .into()
-}
-
-fn branch_stack_row_content_exact(
-    row_data: &BranchDisplayRow,
-    trailing_cover_w: f32,
-    max_text_width: f32,
-) -> Element<'static, Message> {
-    let color = branch_stack_text_color(row_data);
-    branch_row_content_exact_inner(row_data, trailing_cover_w, max_text_width, color, color)
+    container(
+        row(items)
+            .spacing(PILL_ELEMENT_SPACING)
+            .align_y(iced::Alignment::Center),
+    )
+    .height(PILL_HEIGHT)
+    .padding([5.0, PILL_PADDING_X])
 }
 
 // ─── Pill widget ──────────────────────────────────────────────────────────────
@@ -175,12 +157,12 @@ fn branch_stack_label(
 ) -> Element<'static, Message> {
     let border_color = branch_stack_border(row_data);
 
-    container(branch_stack_row_content_exact(
+    branch_label_row(
         row_data,
+        display_name_for_width(&row_data.name, max_text_width),
         0.0,
-        max_text_width,
-    ))
-    .padding(Padding::from([5, 10]))
+        branch_stack_text_color(row_data),
+    )
     .style(move |_: &Theme| container::Style {
         background: Some(background.into()),
         border: Border {
@@ -307,7 +289,7 @@ fn empty_cell(bg: Color, commit_idx: usize) -> Element<'static, Message> {
         .on_press(Message::repo(RepositoryMessage::Center(
             CenterAction::CommitClicked(commit_idx),
         )))
-        .padding(Padding::from([5, BRANCH_LABEL_INSET_X]))
+        .padding([CELL_PADDING_Y, f32::from(BRANCH_LABEL_INSET_X)])
         .width(Length::Fill)
         .height(Length::Fixed(ROW_H));
 
@@ -475,7 +457,7 @@ pub fn branch_label_cell<'a>(
         .on_press(Message::repo(RepositoryMessage::Center(
             CenterAction::CommitClicked(commit_idx),
         )))
-        .padding(Padding::from([5, BRANCH_LABEL_INSET_X]))
+        .padding([CELL_PADDING_Y, f32::from(BRANCH_LABEL_INSET_X)])
         .width(Length::Fill)
         .height(Length::Fixed(ROW_H));
 
