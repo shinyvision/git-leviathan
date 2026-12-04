@@ -89,6 +89,52 @@ pub(super) fn git_files(
     super::process::capture_program(command, args[0], None)
 }
 
+pub(super) enum FilterDirection {
+    ToIndex,
+    ToWorktree,
+}
+
+/// Convert bytes using Git's attributes for this path, without writing blobs
+/// to the repository or updating its index.
+pub(super) fn convert_file_content(
+    repo: &Repository,
+    path: &str,
+    content: &[u8],
+    direction: FilterDirection,
+) -> Result<Vec<u8>, GitError> {
+    let dir = command_dir(repo)?;
+    let objects = tempfile::tempdir().map_err(|e| GitError::Other(e.to_string()))?;
+    let command = || {
+        let mut git = std::process::Command::new("git");
+        git.current_dir(&dir)
+            .env("GIT_OBJECT_DIRECTORY", objects.path());
+        git
+    };
+    let mut path_option = std::ffi::OsString::from("--path=");
+    path_option.push(super::paths::native(path));
+    let mut hash = command();
+    hash.args(["hash-object", "-w", "--stdin"]);
+    if matches!(direction, FilterDirection::ToIndex) {
+        hash.arg(&path_option);
+    }
+    let output = super::process::spawn_program(hash, content, "convert file content")?;
+    if !output.status.success() {
+        return Err(GitError::Other(process_output_detail(&output)));
+    }
+    let mut cat = command();
+    cat.arg("cat-file");
+    match direction {
+        FilterDirection::ToIndex => cat.arg("blob"),
+        FilterDirection::ToWorktree => cat.arg("--filters").arg(path_option),
+    };
+    cat.arg(String::from_utf8_lossy(&output.stdout).trim());
+    let output = super::process::capture_program(cat, "read converted file", None)?;
+    if !output.status.success() {
+        return Err(GitError::Other(process_output_detail(&output)));
+    }
+    Ok(output.stdout)
+}
+
 pub(super) fn requires_native_diff(repo: &Repository) -> bool {
     if repo.index().and_then(|mut i| i.read(false)).is_err() {
         return true;

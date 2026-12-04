@@ -451,7 +451,8 @@ impl CanvasRow for DiffRow {
                 // non-ASCII lines build the prefix ONCE here rather than
                 // rescanning from the start per segment, which was quadratic on
                 // the hot draw path.
-                let cell_prefix = (!line_text.is_ascii()).then(|| cell_offset_prefix(line_text));
+                let cell_prefix = (!line_text.is_ascii() || line_text.as_bytes().contains(&b'\t'))
+                    .then(|| cell_offset_prefix(line_text));
                 let col_to_cells = |col: usize| -> usize {
                     match &cell_prefix {
                         None => col,
@@ -509,7 +510,7 @@ fn draw_highlighted_spans(
         }
         let color = span.style.color.unwrap_or(theme::TEXT_PRIMARY);
         frame.fill_text(Text {
-            content: span.text.clone(),
+            content: span.text.replace('\t', "    "),
             position: Point::new(x, baseline_y),
             color,
             size: Pixels(theme::FONT_DIFF),
@@ -543,7 +544,7 @@ fn cell_offset_prefix(text: &str) -> Vec<usize> {
 
 fn draw_single_span(frame: &mut Frame, x: f32, y: f32, content: &str, color: Color) {
     frame.fill_text(Text {
-        content: content.to_string(),
+        content: content.replace('\t', "    "),
         position: Point::new(x, y),
         color,
         size: Pixels(theme::FONT_DIFF),

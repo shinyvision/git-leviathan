@@ -1,5 +1,4 @@
 use git2::{Oid, RepositoryState, StatusShow};
-#[cfg(test)]
 use std::path::Path;
 
 use crate::{
@@ -304,15 +303,8 @@ pub(super) fn stage_files(service: &GitService, paths: &[String]) -> Result<(), 
                 .symlink_metadata()
                 .is_ok_and(|m| !m.is_dir())
         });
-        let mut check = std::process::Command::new("git");
-        check
-            .current_dir(dir)
-            .args(["check-ignore", "-z", "--stdin"]);
-        let ignored = spawn_program(check, &path_input(&paths)?, "inspect selected files")?;
-        match ignored.status.code() {
-            Some(0) => return Err(GitError::Other("selection includes an ignored file".into())),
-            Some(1) => (),
-            _ => return Err(GitError::Other(process_output_detail(&ignored))),
+        if any_ignored_path(dir, &paths)? {
+            return Err(GitError::Other("selection includes an ignored file".into()));
         }
         let mut command = std::process::Command::new("git");
         command
@@ -321,6 +313,27 @@ pub(super) fn stage_files(service: &GitService, paths: &[String]) -> Result<(), 
         return run_index_paths(command, &paths);
     }
     update_index_paths(service, &["add", "--all"], &paths)
+}
+
+fn any_ignored_path(dir: &Path, paths: &[String]) -> Result<bool, GitError> {
+    // check-ignore rejects --literal-pathspecs. A dot prefix prevents a
+    // leading colon from introducing pathspec magic, including on stdin.
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(b"./");
+        input.extend_from_slice(&super::paths::bytes(path));
+        input.push(0);
+    }
+    let mut check = std::process::Command::new("git");
+    check
+        .current_dir(dir)
+        .args(["check-ignore", "-z", "--stdin"]);
+    let output = spawn_program(check, &input, "inspect ignored paths")?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(GitError::Other(process_output_detail(&output))),
+    }
 }
 
 /// A literal Git pathspec still matches descendants of the selected path.
@@ -513,22 +526,12 @@ pub(super) fn discard_file(service: &mut GitService, path: &str) -> Result<(), G
                     "move directory '{name}' before discarding this file"
                 )));
             }
-            if workdir.join(&path).symlink_metadata().is_ok() {
-                let mut command = std::process::Command::new("git");
-                command
-                    .current_dir(workdir)
-                    .args(["check-ignore", "-q", "--"])
-                    .arg(&path);
-                let ignored = spawn_program(command, &[], "inspect ignored file")?;
-                match ignored.status.code() {
-                    Some(0) => {
-                        return Err(GitError::Other(format!(
-                            "move ignored file '{name}' before restoring it"
-                        )))
-                    }
-                    Some(1) => (),
-                    _ => return Err(GitError::Other(process_output_detail(&ignored))),
-                }
+            if workdir.join(&path).symlink_metadata().is_ok()
+                && any_ignored_path(workdir, std::slice::from_ref(name))?
+            {
+                return Err(GitError::Other(format!(
+                    "move ignored file '{name}' before restoring it"
+                )));
             }
         }
     }
@@ -946,6 +949,25 @@ mod tests {
         let diff = service.load_working_tree_diff("link", false).unwrap();
         assert_eq!(diff.old_file_content.as_deref(), Some("old-target"));
         assert_eq!(diff.new_file_content.as_deref(), Some("new-target"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pathspec_magic_in_a_filename_is_literal_for_discard_and_stage() {
+        let (temp, repo) = init_test_repo("colon_filename");
+        let name = ":(todo).txt";
+        write_file(&temp.path, name, "original");
+        commit_all(&repo, "literal filename");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        write_file(&temp.path, name, "draft");
+        service.discard_file(name).unwrap();
+        assert_eq!(std::fs::read(temp.path.join(name)).unwrap(), b"original");
+        std::fs::remove_file(temp.path.join(name)).unwrap();
+        write_file(&temp.path, ":(todo).txt/child", "separate draft");
+        service.stage_file(name).unwrap();
+        let dirty = service.load_dirty_snapshot().unwrap();
+        assert_eq!(dirty.staged_files[0].path, name);
+        assert_eq!(dirty.unstaged_files[0].path, ":(todo).txt/child");
     }
 
     #[test]

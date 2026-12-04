@@ -132,6 +132,7 @@ pub struct DiffTruncation {
 pub struct DirtyDiffSignature {
     pub left: Option<String>,
     pub right: Option<String>,
+    attributes: Vec<u8>,
 }
 
 pub(super) fn load_working_tree_diff(
@@ -143,35 +144,13 @@ pub(super) fn load_working_tree_diff(
     let old_path = super::working_tree::dirty_diff_old_path(repo, file_path, is_staged)?;
     let path = super::paths::native(file_path);
     let native_index = super::helpers::requires_native_diff(repo);
-    let attrs = ["working-tree-encoding", "filter", "eol", "ident", "text"];
-    let filtered = if is_staged {
-        false
-    } else if native_index {
-        let mut args = vec!["check-attr", "-z"];
-        args.extend(attrs);
-        let output = super::helpers::git_files(repo, &args, &[file_path])?;
-        if !output.status.success() {
-            return Err(GitError::Other(super::helpers::process_output_detail(
-                &output,
-            )));
-        }
-        output
-            .stdout
+    let attributes = diff_attributes(repo, file_path)?;
+    let filtered = !is_staged
+        && attributes
             .split(|b| *b == 0)
             .skip(2)
             .step_by(3)
-            .any(|value| !matches!(value, b"unspecified" | b"unset"))
-    } else {
-        attrs.iter().any(|name| {
-            repo.get_attr_bytes(&path, name, git2::AttrCheckFlags::FILE_THEN_INDEX)
-                .is_ok_and(|value| {
-                    matches!(
-                        git2::AttrValue::from_bytes(value),
-                        git2::AttrValue::String(_) | git2::AttrValue::True
-                    )
-                })
-        })
-    };
+            .any(|value| !matches!(value, b"unspecified" | b"unset"));
     let diff = if filtered || native_index {
         native_file_diff(repo, &old_path, file_path, is_staged)?
     } else {
@@ -248,7 +227,9 @@ pub(super) fn load_working_tree_diff(
             },
         );
     }
-    result.dirty_signature = Some(signature_for_paths(repo, &old_path, file_path, is_staged));
+    result.dirty_signature = Some(signature_for_paths(
+        repo, &old_path, file_path, is_staged, attributes,
+    ));
     Ok(result)
 }
 
@@ -335,40 +316,21 @@ fn native_file_diff(
 /// used for syntax highlighting out of the user's object database.
 fn filtered_workdir_content(repo: &git2::Repository, path: &str) -> Result<FileContent, GitError> {
     let dir = super::helpers::command_dir(repo)?;
-    let relative = super::paths::native(path);
-    let bytes = std::fs::metadata(std::path::Path::new(&dir).join(&relative))
+    let full_path = std::path::Path::new(&dir).join(super::paths::native(path));
+    let bytes = std::fs::metadata(&full_path)
         .map_err(|e| GitError::Other(e.to_string()))?
         .len() as usize;
     if bytes > MAX_HIGHLIGHT_FILE_BYTES {
-        return Ok(FileContent::skipped(DiffContentSkipReason::TooManyBytes {
-            bytes,
-            max: MAX_HIGHLIGHT_FILE_BYTES,
-        }));
+        return Ok(large_workdir_content(&full_path, bytes));
     }
-    let objects = tempfile::tempdir().map_err(|e| GitError::Other(e.to_string()))?;
-    let mut hash = std::process::Command::new("git");
-    hash.current_dir(&dir)
-        .env("GIT_OBJECT_DIRECTORY", objects.path())
-        .args(["hash-object", "-w", "--"])
-        .arg(relative);
-    let output = super::process::capture_program(hash, "read filtered file", None)?;
-    if !output.status.success() {
-        return Err(GitError::Other(super::helpers::process_output_detail(
-            &output,
-        )));
-    }
-    let id = String::from_utf8_lossy(&output.stdout);
-    let mut cat = std::process::Command::new("git");
-    cat.current_dir(dir)
-        .env("GIT_OBJECT_DIRECTORY", objects.path())
-        .args(["cat-file", "blob", id.trim()]);
-    let output = super::process::capture_program(cat, "read filtered blob", None)?;
-    if !output.status.success() {
-        return Err(GitError::Other(super::helpers::process_output_detail(
-            &output,
-        )));
-    }
-    Ok(content_from_bytes(&output.stdout))
+    let raw = std::fs::read(full_path).map_err(|e| GitError::Other(e.to_string()))?;
+    let bytes = super::helpers::convert_file_content(
+        repo,
+        path,
+        &raw,
+        super::helpers::FilterDirection::ToIndex,
+    )?;
+    Ok(content_from_bytes(&bytes))
 }
 
 pub(super) fn compute_dirty_signature(
@@ -378,7 +340,35 @@ pub(super) fn compute_dirty_signature(
 ) -> DirtyDiffSignature {
     let old_path = super::working_tree::dirty_diff_old_path(repo, file_path, is_staged)
         .unwrap_or_else(|_| file_path.to_owned());
-    signature_for_paths(repo, &old_path, file_path, is_staged)
+    signature_for_paths(
+        repo,
+        &old_path,
+        file_path,
+        is_staged,
+        diff_attributes(repo, file_path).unwrap_or_default(),
+    )
+}
+
+fn diff_attributes(repo: &git2::Repository, path: &str) -> Result<Vec<u8>, GitError> {
+    let output = super::helpers::git_files(
+        repo,
+        &[
+            "check-attr",
+            "-z",
+            "working-tree-encoding",
+            "filter",
+            "eol",
+            "ident",
+            "text",
+        ],
+        &[path],
+    )?;
+    if !output.status.success() {
+        return Err(GitError::Other(super::helpers::process_output_detail(
+            &output,
+        )));
+    }
+    Ok(output.stdout)
 }
 
 fn signature_for_paths(
@@ -386,6 +376,7 @@ fn signature_for_paths(
     old_path: &str,
     file_path: &str,
     is_staged: bool,
+    attributes: Vec<u8>,
 ) -> DirtyDiffSignature {
     let left_key = |id: git2::Oid, mode: u32| format!("{old_path}:{mode:o}:{id}");
     if is_staged {
@@ -399,6 +390,7 @@ fn signature_for_paths(
         let index =
             super::helpers::index_entry(repo, file_path).map(|(id, mode)| format!("{mode:o}:{id}"));
         DirtyDiffSignature {
+            attributes,
             left: head,
             right: index,
         }
@@ -424,6 +416,7 @@ fn signature_for_paths(
                 format!("{size}:{mtime}:{mode:o}")
             });
         DirtyDiffSignature {
+            attributes,
             left: index,
             right: workdir,
         }
@@ -590,7 +583,7 @@ where
                         "<non-UTF-8 diff line>\n"
                     }
                 };
-                let content = raw_content.trim_end_matches('\n').replace('\t', "    ");
+                let content = raw_content.trim_end_matches('\n').to_owned();
                 let segments = vec![DiffSegment {
                     kind: match line_type {
                         DiffLineType::Addition => SegmentKind::Addition,
@@ -707,15 +700,30 @@ fn content_from_workdir(repo: &git2::Repository, file_path: &str) -> FileContent
         return FileContent::missing();
     }
     if meta.len() as usize > MAX_HIGHLIGHT_FILE_BYTES {
-        return FileContent::skipped(DiffContentSkipReason::TooManyBytes {
-            bytes: meta.len() as usize,
-            max: MAX_HIGHLIGHT_FILE_BYTES,
-        });
+        return large_workdir_content(&path, meta.len() as usize);
     }
     let Ok(bytes) = std::fs::read(path) else {
         return FileContent::missing();
     };
     content_from_bytes(&bytes)
+}
+
+fn large_workdir_content(path: &std::path::Path, size: usize) -> FileContent {
+    use std::io::Read;
+    let mut prefix = Vec::new();
+    if std::fs::File::open(path)
+        .and_then(|file| file.take(64 * 1024).read_to_end(&mut prefix))
+        .is_ok()
+        && (prefix.contains(&0) || std::str::from_utf8(&prefix).is_err())
+    {
+        if let Some(kind) = crate::services::media::sniff_media_kind(&prefix) {
+            return FileContent::skipped(DiffContentSkipReason::Media(kind));
+        }
+    }
+    FileContent::skipped(DiffContentSkipReason::TooManyBytes {
+        bytes: size,
+        max: MAX_HIGHLIGHT_FILE_BYTES,
+    })
 }
 
 fn content_from_head(repo: &git2::Repository, file_path: &str) -> FileContent {
@@ -770,6 +778,11 @@ fn binary_skip_reason(bytes: &[u8]) -> DiffContentSkipReason {
 }
 
 fn content_from_bytes(bytes: &[u8]) -> FileContent {
+    // Match Git's binary detection for NUL-bearing working-tree files,
+    // including media containers whose bytes happen to be valid UTF-8.
+    if bytes[..bytes.len().min(8000)].contains(&0) {
+        return FileContent::skipped(binary_skip_reason(bytes));
+    }
     if bytes.len() > MAX_HIGHLIGHT_FILE_BYTES {
         return FileContent::skipped(DiffContentSkipReason::TooManyBytes {
             bytes: bytes.len(),
@@ -1091,6 +1104,43 @@ mod tests {
             old_lineno: None,
             new_lineno: None,
             segments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn unstaged_signature_uses_effective_attributes_of_the_selected_path() {
+        let (temp, _) = init_test_repo("diff_attribute_change");
+        let service = GitService::open(temp.path_str()).unwrap();
+        write_file(&temp.path, "tracked.txt", "modified\r\n");
+        write_file(&temp.path, ".gitattributes", "*.txt -text\n");
+        let before = service
+            .load_working_tree_diff("tracked.txt", false)
+            .unwrap()
+            .dirty_signature
+            .unwrap();
+        write_file(&temp.path, ".gitattributes", "*.txt text\n");
+        let after = service.compute_dirty_file_signature("tracked.txt", false);
+        assert_ne!(before, after);
+        write_file(&temp.path, ".gitattributes", "*.txt text\n*.png binary\n");
+        assert_eq!(
+            after,
+            service.compute_dirty_file_signature("tracked.txt", false)
+        );
+    }
+
+    #[test]
+    fn extensionless_wave_is_recognized_before_and_after_staging() {
+        use crate::services::media::MediaKind;
+        let (temp, _) = init_test_repo("wav_preview");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x04\0\0\0\x40\x40\x40\x40";
+        std::fs::write(temp.path.join("recording"), wav).unwrap();
+        for staged in [false, true] {
+            if staged {
+                service.stage_file("recording").unwrap();
+            }
+            let diff = service.load_working_tree_diff("recording", staged).unwrap();
+            assert_eq!(diff.fallbacks.media_kind(), Some(MediaKind::Audio));
         }
     }
 

@@ -185,7 +185,7 @@ impl CanvasRow for ConflictRow {
                 span.style.color.unwrap_or(theme::TEXT_PRIMARY)
             };
             frame.fill_text(Text {
-                content: span.text.clone(),
+                content: span.text.replace('\t', "    "),
                 position: Point::new(x, baseline_y),
                 color,
                 size: Pixels(theme::FONT_DIFF),

@@ -55,34 +55,26 @@ pub(super) fn load_conflict_resolution(
         .ok_or_else(|| GitError::Other("repository has no working directory".to_string()))?;
     let full_path = workdir.join(super::paths::native(file_path));
     ensure_regular_file(&full_path)?;
-    let content = std::fs::read_to_string(&full_path).map_err(|e| {
-        GitError::Other(format!(
-            "failed to read conflicted file '{}': {e}",
-            file_path
-        ))
-    })?;
-
+    let bytes = std::fs::read(&full_path)
+        .map_err(|e| GitError::Other(format!("read '{file_path}': {e}")))?;
+    let (marker_size, encoding) = conflict_attributes(service, file_path)?;
+    let source_hash = conflict_source_hash(&bytes, encoding.as_deref());
+    let canonical = if encoding.is_some() {
+        super::helpers::convert_file_content(
+            &service.repo,
+            file_path,
+            &bytes,
+            super::helpers::FilterDirection::ToIndex,
+        )?
+    } else {
+        bytes
+    };
+    let content = std::str::from_utf8(&canonical)
+        .map_err(|e| GitError::Other(format!("invalid text in '{file_path}': {e}")))?;
     if content.contains('\0') {
         return Err(GitError::Other(format!("'{file_path}' contains binary data. Resolve it in the worktree, then mark it resolved.")));
     }
-    let attrs = super::helpers::git_files(
-        &service.repo,
-        &["check-attr", "-z", "conflict-marker-size"],
-        &[file_path],
-    )?;
-    if !attrs.status.success() {
-        return Err(GitError::Other(super::helpers::process_output_detail(
-            &attrs,
-        )));
-    }
-    let marker_size = attrs
-        .stdout
-        .split(|b| *b == 0)
-        .nth(2)
-        .and_then(|v| std::str::from_utf8(v).ok()?.parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(7);
-    let mut result = parse_conflict_content(file_path, &content, marker_size)?;
+    let mut result = parse_conflict_content(file_path, content, marker_size, source_hash)?;
     if let Some(ConflictBlock::Conflict(last)) = result.blocks.last_mut() {
         // Git inserts a newline before the marker even when the original
         // blob had none. At EOF only the index can distinguish those cases.
@@ -99,6 +91,48 @@ pub(super) fn load_conflict_resolution(
         }
     }
     Ok(result)
+}
+
+fn conflict_attributes(
+    service: &GitService,
+    path: &str,
+) -> Result<(usize, Option<Vec<u8>>), GitError> {
+    let attrs = super::helpers::git_files(
+        &service.repo,
+        &[
+            "check-attr",
+            "-z",
+            "conflict-marker-size",
+            "working-tree-encoding",
+        ],
+        &[path],
+    )?;
+    if !attrs.status.success() {
+        return Err(GitError::Other(super::helpers::process_output_detail(
+            &attrs,
+        )));
+    }
+    let mut values = attrs.stdout.split(|b| *b == 0).skip(2).step_by(3);
+    let marker_size = values
+        .next()
+        .and_then(|v| std::str::from_utf8(v).ok()?.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(7);
+    let encoding = values
+        .next()
+        .filter(|v| !matches!(*v, b"unspecified" | b"unset"))
+        .map(<[u8]>::to_vec);
+    Ok((marker_size, encoding))
+}
+
+fn conflict_source_hash(bytes: &[u8], encoding: Option<&[u8]>) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    if let Some(encoding) = encoding {
+        hash.update(encoding);
+        hash.update([0]);
+    }
+    hash.update(bytes);
+    hash.finalize().into()
 }
 
 pub(super) fn load_modify_delete_conflict(
@@ -164,11 +198,22 @@ pub(super) fn save_conflict_resolution(
     ensure_regular_file(&full_path)?;
     let current = std::fs::read(&full_path)
         .map_err(|e| GitError::Other(format!("read '{file_path}': {e}")))?;
-    if <[u8; 32]>::from(Sha256::digest(&current)) != source_hash {
+    let (_, encoding) = conflict_attributes(service, file_path)?;
+    if conflict_source_hash(&current, encoding.as_deref()) != source_hash {
         return Err(GitError::Other(format!("'{file_path}' changed since the resolver opened. Reopen it to review the current contents.")));
     }
 
-    std::fs::write(&full_path, content).map_err(|e| {
+    let output = if encoding.is_some() {
+        super::helpers::convert_file_content(
+            &service.repo,
+            file_path,
+            content.as_bytes(),
+            super::helpers::FilterDirection::ToWorktree,
+        )?
+    } else {
+        content.as_bytes().to_owned()
+    };
+    std::fs::write(&full_path, output).map_err(|e| {
         GitError::Other(format!(
             "failed to write resolved file '{}': {e}",
             file_path
@@ -238,6 +283,7 @@ fn parse_conflict_content(
     file_path: &str,
     content: &str,
     marker_size: usize,
+    source_hash: [u8; 32],
 ) -> Result<ConflictResolutionResult, GitError> {
     // Keep CR bytes in the stored lines so choosing a hunk preserves mixed
     // line endings. Marker recognition and display can ignore the CR.
@@ -310,7 +356,7 @@ fn parse_conflict_content(
         theirs_label: theirs_label.unwrap_or_else(|| "B".into()),
         blocks,
         has_trailing_newline: content.ends_with('\n'),
-        source_hash: Sha256::digest(content).into(),
+        source_hash,
     })
 }
 
@@ -337,9 +383,67 @@ mod tests {
     use super::{parse_conflict_content, ConflictBlock};
 
     #[test]
+    fn resolving_utf16_conflict_preserves_worktree_encoding_and_stages_utf8() {
+        use crate::services::git::{process::spawn_git_command, GitService};
+        use crate::services::test_support::{configure_test_signature, init_test_repo, write_file};
+        let (temp, repo) = init_test_repo("resolve_encoded_conflict");
+        configure_test_signature(&repo);
+        let local = repo.head().unwrap().shorthand().unwrap().to_owned();
+        let path = temp.path.join("notes.txt");
+        let encode = |s: &str| {
+            s.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        write_file(
+            &temp.path,
+            ".gitattributes",
+            "notes.txt text working-tree-encoding=UTF-16LE\n",
+        );
+        std::fs::write(&path, encode("base\n")).unwrap();
+        service.stage_all_dirty_changes().unwrap();
+        service.commit_dirty_changes("encoded file", "").unwrap();
+        let run = |cmd: &[&str]| {
+            assert!(spawn_git_command(temp.path_str(), cmd, "setup")
+                .unwrap()
+                .status
+                .success())
+        };
+        run(&["switch", "-c", "incoming"]);
+        std::fs::write(&path, encode("incoming\n")).unwrap();
+        run(&["commit", "-qam", "incoming"]);
+        run(&["switch", &local]);
+        std::fs::write(&path, encode("local\n")).unwrap();
+        run(&["commit", "-qam", "local"]);
+        assert!(
+            !spawn_git_command(temp.path_str(), &["merge", "incoming"], "prepare conflict")
+                .unwrap()
+                .status
+                .success()
+        );
+        let view = service.load_conflict_resolution("notes.txt").unwrap();
+        assert!(view
+            .blocks
+            .iter()
+            .any(|b| matches!(b, ConflictBlock::Conflict(_))));
+        service
+            .save_conflict_resolution("notes.txt", "résolu\n", view.source_hash)
+            .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), encode("résolu\n"));
+        let index = spawn_git_command(
+            temp.path_str(),
+            &["show", ":notes.txt"],
+            "read staged resolution",
+        )
+        .unwrap();
+        assert_eq!(index.stdout, "résolu\n".as_bytes());
+    }
+
+    #[test]
     fn parses_custom_width_diff3_markers_and_retains_mixed_line_endings() {
         let input = "header\n<<<< HEAD\r\n======= literal\r\n|||| base\r\nold\r\n====\r\nnew\r\n>>>> topic\r\ntail";
-        let parsed = parse_conflict_content("file.txt", input, 4).unwrap();
+        let parsed = parse_conflict_content("file.txt", input, 4, [0; 32]).unwrap();
         assert!(!parsed.has_trailing_newline);
         let ConflictBlock::Conflict(hunk) = &parsed.blocks[1] else {
             panic!("expected conflict");
@@ -348,7 +452,7 @@ mod tests {
         assert_eq!(hunk.theirs_lines, ["new\r"]);
         assert_eq!(hunk.ours_label, "HEAD");
         assert_eq!(hunk.theirs_label, "topic");
-        assert!(parse_conflict_content("file.txt", "<<<<<<< HEAD\ncontent", 7).is_err());
+        assert!(parse_conflict_content("file.txt", "<<<<<<< HEAD\ncontent", 7, [0; 32]).is_err());
     }
 
     #[test]
@@ -357,6 +461,7 @@ mod tests {
             "tracked.txt",
             "top\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> refs/heads/feature\nbottom\n",
             7,
+            [0; 32],
         )
         .unwrap();
 
