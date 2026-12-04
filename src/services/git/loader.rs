@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use git2::{BranchType, Sort};
 
-use crate::services::{CommitSnapshot, RefsSnapshot, RepoSnapshot};
+use crate::services::{CommitSnapshot, RefsSnapshot, RepoSnapshot, StashSnapshot};
 
 use super::{
     refs::load_refs, stashes::load_stashes, working_tree::load_dirty_snapshot, GitService,
@@ -28,7 +28,8 @@ struct CommonSnapshot {
 
 fn load_common(service: &GitService, commit_limit: usize) -> CommonSnapshot {
     let refs = load_refs(service);
-    let (commits, has_more_commits) = load_commits(service, &refs, commit_limit);
+    let stashes = load_stashes(service);
+    let (commits, has_more_commits) = load_commits(service, &refs, &stashes, commit_limit);
     let current_branch = service.current_branch_name();
     let remote_names = load_remote_names(service);
     let default_remote_name = pick_default_remote(&remote_names);
@@ -49,7 +50,7 @@ fn load_common(service: &GitService, commit_limit: usize) -> CommonSnapshot {
         commits,
         refs,
         dirty: load_dirty_snapshot(service),
-        stashes: load_stashes(service),
+        stashes,
         current_branch,
         head_hash: head_hash(service),
         has_more_commits,
@@ -149,6 +150,7 @@ pub(super) fn can_fast_forward_current_to(service: &GitService, target_branch: &
 fn load_commits(
     service: &GitService,
     refs: &[crate::services::RepoRef],
+    stashes: &[StashSnapshot],
     commit_limit: usize,
 ) -> (Vec<CommitSnapshot>, bool) {
     let mut revwalk = match service.repo.revwalk() {
@@ -157,8 +159,14 @@ fn load_commits(
     };
     let _ = revwalk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME);
 
-    for repo_ref in refs {
-        let Ok(oid) = git2::Oid::from_str(&repo_ref.target_hash) else {
+    // Stashes keep their original bases after branch rewrites and deletions.
+    // The presenter inserts each stash above its base when that page is loaded.
+    for hash in refs
+        .iter()
+        .map(|r| &r.target_hash)
+        .chain(stashes.iter().map(|s| &s.parent_hash))
+    {
+        let Ok(oid) = git2::Oid::from_str(hash) else {
             continue;
         };
         let _ = revwalk.push(oid);
@@ -288,6 +296,33 @@ mod tests {
             Some("origin".to_string())
         );
     }
+    #[test]
+    fn stash_remains_selectable_and_can_be_applied_after_rewording_its_base() {
+        let (temp, repo) = test_support::init_test_repo("orphaned_stash_base");
+        test_support::configure_test_signature(&repo);
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let base = repo.head().unwrap().target().unwrap().to_string();
+        test_support::write_file(&temp.path, "tracked.txt", "saved draft");
+        service.create_stash(Some("saved draft")).unwrap();
+        let stash = repo.refname_to_id("refs/stash").unwrap().to_string();
+        service.reword_commit(&base, "new root message").unwrap();
+        assert!(service.load_repo(1).has_more_commits);
+        let loaded = crate::services::presenter::projection::project_loaded(service.load_repo(10));
+        assert!(!loaded.has_more_commits);
+        let row = loaded
+            .projection
+            .commits
+            .iter()
+            .find(|c| c.hash == stash)
+            .unwrap();
+        assert_eq!(row.kind, crate::core::CommitKind::Stash);
+        service.apply_stash(&row.hash).unwrap();
+        assert_eq!(
+            std::fs::read(temp.path.join("tracked.txt")).unwrap(),
+            b"saved draft"
+        );
+    }
+
     #[test]
     fn history_decodes_the_declared_message_encoding() {
         let (temp, repo) = test_support::init_test_repo("encoded_message");

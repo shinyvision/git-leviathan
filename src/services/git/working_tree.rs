@@ -602,6 +602,10 @@ pub(super) fn with_saved_paths(
         .prefix(".git-leviathan-discard-")
         .tempdir_in(workdir)
         .map_err(|e| GitError::Other(format!("prepare discard: {e}")))?;
+    // Index-change hooks and other Git clients can inspect status while a
+    // checkout runs. Recovery copies must never appear as changes to stage.
+    std::fs::write(scratch.path().join(".gitignore"), b"*\n")
+        .map_err(|e| GitError::Other(format!("protect recovery files: {e}")))?;
     let mut originals = Vec::new();
     let result = (|| {
         for (i, relative) in paths.iter().enumerate() {
