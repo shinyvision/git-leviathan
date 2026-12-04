@@ -251,15 +251,6 @@ pub(in crate::screens::repository) fn dispatch_result(
             remote_name,
             result,
         } => tag_ops::on_tag_pushed(screen, operation_id, tag_name, remote_name, result),
-        RepositoryMessage::TagDeletedFromRemote {
-            operation_id,
-            tag_name,
-            remote_name,
-            result,
-        } => {
-            tag_ops::on_tag_deleted_from_remote(screen, operation_id, tag_name, remote_name, result)
-        }
-
         RepositoryMessage::RemoteAdded {
             operation_id,
             result,

@@ -4,6 +4,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+/// Configure process-wide libgit2 options before starting any repository workers.
+///
+/// # Safety
+/// No other thread may be using libgit2 during this call.
+pub(crate) unsafe fn configure_libgit2() {
+    // libgit2 resolves relative gitdir and commondir links. Native Git writes them.
+    unsafe {
+        git2::opts::set_extensions(&["relativeworktrees"]).expect("register relative worktrees");
+        let _ = git2::opts::set_mwindow_size(8 * 1024 * 1024);
+        let _ = git2::opts::set_mwindow_mapped_limit(64 * 1024 * 1024);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum GitStatus {
     Available {

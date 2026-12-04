@@ -18,7 +18,7 @@ pub(super) mod process;
 mod push;
 mod rebase;
 mod refs;
-mod remote_rename;
+mod remote_refs;
 mod remotes;
 mod revert;
 mod reword;
@@ -563,16 +563,18 @@ impl GitService {
         tags::create_tag(self, tag_name, target_hash)
     }
 
-    pub fn delete_tag(&mut self, tag_name: &str) -> Result<(), GitError> {
-        tags::delete_tag(self, tag_name)
+    pub fn delete_tag(&mut self, tag_name: &str, remotes: &[String]) -> Result<(), GitError> {
+        tags::delete_tag(self, tag_name, remotes)
     }
 
-    pub fn push_tag(&mut self, remote_name: &str, tag_name: &str) -> Result<(), GitError> {
+    pub fn tag_object_id(&self, tag_name: &str) -> Result<git2::Oid, GitError> {
+        self.repo
+            .refname_to_id(&format!("refs/tags/{tag_name}"))
+            .map_err(|e| helpers::wrap_git2_error("read local tag", e))
+    }
+
+    pub fn push_tag(&mut self, remote_name: &str, tag_name: &str) -> Result<git2::Oid, GitError> {
         tags::push_tag(self, remote_name, tag_name)
-    }
-
-    pub fn delete_remote_tag(&mut self, remote_name: &str, tag_name: &str) -> Result<(), GitError> {
-        tags::delete_remote_tag(self, remote_name, tag_name)
     }
 
     pub fn list_remote_tags(&self, remote_name: &str) -> Result<RemoteTags, GitError> {
@@ -711,6 +713,37 @@ mod tests {
 
         assert!(repo
             .find_branch("feature/delete-me", git2::BranchType::Local)
+            .is_err());
+    }
+
+    #[test]
+    fn busy_config_preserves_branch_and_description_across_rename_and_delete() {
+        let (temp, repo) = init_test_repo("busy_branch_config");
+        create_branch(&repo, "topic");
+        repo.config()
+            .unwrap()
+            .set_str("branch.topic.description", "my draft")
+            .unwrap();
+        let lock = repo.path().join("config.lock");
+        std::fs::write(&lock, b"busy").unwrap();
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        assert!(service.rename_branch("topic", "renamed", false).is_err());
+        assert!(service.delete_branch("topic", false, true).is_err());
+        assert!(repo.find_reference("refs/heads/topic").is_ok());
+        assert!(repo.find_reference("refs/heads/renamed").is_err());
+        std::fs::remove_file(lock).unwrap();
+        service.rename_branch("topic", "renamed", false).unwrap();
+        let config = repo.config().unwrap();
+        assert_eq!(
+            config.get_string("branch.renamed.description").unwrap(),
+            "my draft"
+        );
+        assert!(config.get_string("branch.topic.description").is_err());
+        service.delete_branch("renamed", false, false).unwrap();
+        assert!(repo
+            .config()
+            .unwrap()
+            .get_string("branch.renamed.description")
             .is_err());
     }
 
@@ -888,6 +921,21 @@ mod tests {
             git(&["fetch", "origin"]);
             git(&["branch", "--set-upstream-to", &format!("origin/{alias}")]);
             let mut service = GitService::open(temp.path_str()).unwrap();
+            let lock = repo.path().join(format!(
+                "refs/remotes/origin/{}.lock",
+                if alias == "review" {
+                    "new-review"
+                } else {
+                    alias
+                }
+            ));
+            std::fs::write(&lock, b"busy").unwrap();
+            assert!(service
+                .rename_branch(&tracking, "new-review", true)
+                .is_err());
+            assert!(bare.find_reference("refs/heads/review").is_ok());
+            assert!(repo.find_reference(&tracking).is_ok());
+            std::fs::remove_file(lock).unwrap();
             service
                 .rename_branch(&tracking, "new-review", true)
                 .unwrap();
@@ -1032,9 +1080,31 @@ mod tests {
             repo.refname_to_id("refs/remotes/origin/renamed").unwrap(),
             base
         );
-        for server in [first, second] {
+        for server in [&first, &second] {
             assert!(server.find_reference("refs/heads/topic").is_err());
             assert_eq!(server.refname_to_id("refs/heads/renamed").unwrap(), base);
+        }
+        second
+            .config()
+            .unwrap()
+            .set_bool("receive.denyDeletes", true)
+            .unwrap();
+        assert!(service.delete_branch("origin/renamed", true, true).is_err());
+        assert_eq!(
+            repo.refname_to_id("refs/remotes/origin/renamed").unwrap(),
+            base
+        );
+        for server in [&first, &second] {
+            assert_eq!(server.refname_to_id("refs/heads/renamed").unwrap(), base);
+        }
+        second
+            .config()
+            .unwrap()
+            .set_bool("receive.denyDeletes", false)
+            .unwrap();
+        service.delete_branch("origin/renamed", true, true).unwrap();
+        for server in [first, second] {
+            assert!(server.find_reference("refs/heads/renamed").is_err());
         }
     }
 
@@ -1068,20 +1138,20 @@ mod tests {
         assert!(output.status.success());
         let tags = service.list_remote_tags("origin").unwrap();
         assert!(tags.present.contains("refs/tags/v1"));
-        assert!(tags.complete.is_empty());
+        assert!(tags.common_tips.is_empty());
         service.push_tag("origin", "refs/tags/v1").unwrap();
         assert!(service
             .list_remote_tags("origin")
             .unwrap()
-            .complete
-            .contains("refs/tags/v1"));
+            .common_tips
+            .contains_key("refs/tags/v1"));
         let nested = service
             .load_repo(20)
             .refs
             .into_iter()
             .find(|r| r.name == "refs/tags/v1")
             .unwrap();
-        service.delete_tag(&nested.name).unwrap();
+        service.delete_tag(&nested.name, &[]).unwrap();
         assert!(repo.find_reference("refs/tags/v1").is_ok());
         assert!(repo.find_reference("refs/tags/refs/tags/v1").is_err());
     }

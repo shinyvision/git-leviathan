@@ -70,28 +70,28 @@ impl GitRepositoryGateway {
         }
     }
 
-    fn set_tag_remote(&self, tag: &str, remote: &str, present: bool) {
+    fn set_tag_remote(&self, tag: &str, remote: &str, tip: Option<git2::Oid>) {
         if let Ok(mut cache) = self.tag_remotes.lock() {
             let tags = cache.entry(remote.to_owned()).or_default();
-            if present {
+            if let Some(tip) = tip {
                 tags.present.insert(tag.to_owned());
-                tags.complete.insert(tag.to_owned());
+                tags.common_tips.insert(tag.to_owned(), tip);
             } else {
                 tags.present.remove(tag);
-                tags.complete.remove(tag);
+                tags.common_tips.remove(tag);
             }
         }
     }
 
-    fn tag_remotes_snapshot(&self, tag: &str, all: bool) -> Vec<String> {
+    fn tag_remotes_snapshot(&self, tag: &str, local_tip: Option<git2::Oid>) -> Vec<String> {
         let Ok(cache) = self.tag_remotes.lock() else {
             return Vec::new();
         };
         let mut names: Vec<_> = cache
             .iter()
             .filter(|(_, tags)| {
-                if all {
-                    tags.complete.contains(tag)
+                if let Some(tip) = local_tip {
+                    tags.common_tips.get(tag) == Some(&tip)
                 } else {
                     tags.present.contains(tag)
                 }
@@ -702,9 +702,12 @@ impl TagOps for GitRepositoryGateway {
         })
     }
 
-    fn delete_tag(&self, tag_name: &str) -> Result<RepoSnapshot, GitError> {
+    fn delete_tag(&self, tag_name: &str, remotes: &[String]) -> Result<RepoSnapshot, GitError> {
         self.with_service(|service| {
-            service.delete_tag(tag_name)?;
+            service.delete_tag(tag_name, remotes)?;
+            for remote in remotes {
+                self.set_tag_remote(tag_name, remote, None);
+            }
             Ok(service.load_repo(COMMIT_LOAD_LIMIT))
         })
     }
@@ -714,33 +717,22 @@ impl TagOps for GitRepositoryGateway {
         let remote = remote_name.to_string();
         let tag = tag_name.to_string();
         self.with_service(move |service| {
-            service.push_tag(&remote, &tag)?;
-            this.set_tag_remote(&tag, &remote, true);
-            Ok(service.load_repo(COMMIT_LOAD_LIMIT))
-        })
-    }
-
-    fn delete_remote_tag(
-        &self,
-        remote_name: &str,
-        tag_name: &str,
-    ) -> Result<RepoSnapshot, GitError> {
-        let this = self.clone();
-        let remote = remote_name.to_string();
-        let tag = tag_name.to_string();
-        self.with_service(move |service| {
-            service.delete_remote_tag(&remote, &tag)?;
-            this.set_tag_remote(&tag, &remote, false);
+            let pushed = service.push_tag(&remote, &tag)?;
+            this.set_tag_remote(&tag, &remote, Some(pushed));
             Ok(service.load_repo(COMMIT_LOAD_LIMIT))
         })
     }
 
     fn tag_remotes_for(&self, tag_name: &str) -> Vec<String> {
-        self.tag_remotes_snapshot(tag_name, false)
+        self.tag_remotes_snapshot(tag_name, None)
     }
 
     fn fully_pushed_tag_remotes(&self, tag_name: &str) -> Vec<String> {
-        self.tag_remotes_snapshot(tag_name, true)
+        self.with_service_unlocked(|service| {
+            let tip = service.tag_object_id(tag_name)?;
+            Ok(self.tag_remotes_snapshot(tag_name, Some(tip)))
+        })
+        .unwrap_or_default()
     }
 }
 
@@ -775,6 +767,37 @@ mod tests {
                 .delete()
                 .expect("failed to remove setup remote-tracking ref");
         }
+    }
+
+    #[test]
+    fn cached_tags_compare_raw_objects_and_failed_delete_can_retry() {
+        use super::super::TagOps;
+        let (temp, repo) = init_test_repo("tag_objects");
+        let (server_path, server) = init_bare_test_repo("tag_objects_server");
+        add_remote(&repo, "origin", server_path.path_str());
+        let target = repo.head().unwrap().peel(git2::ObjectType::Commit).unwrap();
+        let author = git2::Signature::now("Test", "test@example.invalid").unwrap();
+        repo.tag("release", &target, &author, "first", false)
+            .unwrap();
+        let gateway = GitRepositoryGateway::from_repo_path(temp.path_str());
+        gateway.push_tag("origin", "release").unwrap();
+        assert_eq!(gateway.fully_pushed_tag_remotes("release"), ["origin"]);
+        repo.tag("release", &target, &author, "second", true)
+            .unwrap();
+        assert_eq!(gateway.tag_remotes_for("release"), ["origin"]);
+        assert!(gateway.fully_pushed_tag_remotes("release").is_empty());
+        assert!(gateway.push_tag("origin", "release").is_err());
+        let lock = server.path().join("refs/tags/release.lock");
+        std::fs::write(&lock, b"busy").unwrap();
+        let remotes = gateway.tag_remotes_for("release");
+        assert!(gateway.delete_tag("release", &remotes).is_err());
+        assert!(repo.find_reference("refs/tags/release").is_ok());
+        assert!(server.find_reference("refs/tags/release").is_ok());
+        std::fs::remove_file(lock).unwrap();
+        gateway.delete_tag("release", &remotes).unwrap();
+        assert!(repo.find_reference("refs/tags/release").is_err());
+        assert!(server.find_reference("refs/tags/release").is_err());
+        assert!(gateway.tag_remotes_for("release").is_empty());
     }
 
     #[test]

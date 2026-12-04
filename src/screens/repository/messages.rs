@@ -262,12 +262,6 @@ pub enum RepositoryMessage {
         remote_name: String,
         result: Result<LoadedRepo, GitError>,
     },
-    TagDeletedFromRemote {
-        operation_id: Option<OperationId>,
-        tag_name: String,
-        remote_name: String,
-        result: Result<LoadedRepo, GitError>,
-    },
 
     /// Commit search overlay (Ctrl+F over the graph view).
     CommitSearch(CommitSearchMessage),

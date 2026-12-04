@@ -164,11 +164,12 @@ pub(super) fn confirm_delete_tag(
         tab_id,
         ..
     } = ctx;
+    let remotes = manager.delete_tag_remote_names();
     let tag_clone = tag_name.clone();
     let task = Task::perform(
         git_write_work(move || {
             repository
-                .delete_tag(&tag_clone)
+                .delete_tag(&tag_clone, &remotes)
                 .map(|s| presenter.project_loaded(s))
         }),
         move |result| {

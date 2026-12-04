@@ -809,7 +809,7 @@ fn run_request(
             Ok(GitOpEvents::one("RefsChanged", refs_payload))
         }
         GitOpRequest::DeleteTag { name } => {
-            let snapshot = gateway.delete_tag(name).map_err(|e| e.to_string())?;
+            let snapshot = gateway.delete_tag(name, &[]).map_err(|e| e.to_string())?;
             let mut refs_payload = EventPayload::new();
             refs_payload.insert(
                 "count".into(),

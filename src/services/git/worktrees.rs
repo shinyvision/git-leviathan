@@ -278,9 +278,7 @@ pub(super) fn add_worktree(
         .as_ref()
         .and_then(|r| r.name())
         .and_then(|name| name.strip_prefix("refs/remotes/"))
-        .filter(|_| create)
-        .map(|remote| super::checkout::prepare_tracking_config(service, branch, remote))
-        .transpose()?;
+        .filter(|_| create);
     // Run post-checkout once, after the new branch and tracking settings are ready.
     let mut hooks_config = std::ffi::OsString::from("core.hooksPath=");
     hooks_config.push(primary.path().join("HEAD"));
@@ -312,7 +310,16 @@ pub(super) fn add_worktree(
                     .ok_or_else(|| GitError::Other("invalid worktree path".into()))?,
             )
             .map_err(|e| wrap_git2_error("open new worktree", e))?;
-            super::checkout::checkout_tip(&added, branch, None, commit.id(), "create worktree")
+            // Native Git can upgrade the repo format during worktree add.
+            // Copy its current config after that upgrade, before attaching the new ref.
+            let config = upstream
+                .map(|remote| super::checkout::prepare_tracking_config(service, branch, remote))
+                .transpose()?;
+            super::checkout::checkout_tip(&added, branch, None, commit.id(), "create worktree")?;
+            if let Some(config) = config {
+                config.publish()?;
+            }
+            Ok(())
         };
         if let Err(failure) = attach() {
             if let Err(cleanup) = remove_worktree(service, path) {
@@ -322,9 +329,6 @@ pub(super) fn add_worktree(
             }
             return Err(failure);
         }
-    }
-    if let Some(upstream) = upstream {
-        upstream.publish()?;
     }
 
     // `git worktree add` runs post-checkout in the new worktree, coming from

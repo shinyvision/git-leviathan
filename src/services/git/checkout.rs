@@ -5,7 +5,7 @@ use super::helpers::{
     command_dir, find_branch_or, find_commit_or, process_output_detail, wrap_git2_error,
 };
 use super::hooks::{self, PostHook};
-use super::process::{spawn_git_command, spawn_git_command_with_timeout};
+use super::process::spawn_git_command;
 use super::GitService;
 use crate::services::git_error::GitError;
 
@@ -168,8 +168,10 @@ pub(super) fn delete_branch(
     } else {
         ensure_branch_not_in_other_worktree(service, branch_name)?;
         find_branch_or(&service.repo, branch_name, BranchType::Local)?;
-        // Native Git checks the effective upstream/HEAD ancestry and handles
-        // reflogs and tracking configuration with the reference deletion.
+        let config = super::config_edit::LocalConfigEdit::begin(&service.repo)?;
+        config.change_branch_section(&service.repo, branch_name, None)?;
+        // Let Git enforce worktree ownership and effective upstream/HEAD ancestry.
+        // Our config lock contains the matching branch section removal.
         let flag = if force { "-D" } else { "-d" };
         let output = spawn_git_command(
             &command_dir(&service.repo)?,
@@ -177,7 +179,7 @@ pub(super) fn delete_branch(
             "delete branch",
         )?;
         if output.status.success() {
-            Ok(())
+            config.publish()
         } else {
             Err(GitError::Other(process_output_detail(&output)))
         }
@@ -208,14 +210,24 @@ pub(super) fn rename_branch(
         let (remote_ref, _) = resolve_remote_branch_input(service, old_name)?
             .ok_or_else(|| GitError::RemoteBranchNotFound(old_name.to_string()))?;
 
-        super::remote_rename::rename(service, &remote_ref, new_name)?;
+        super::remote_refs::rename(service, &remote_ref, new_name)?;
     } else {
         ensure_branch_not_in_other_worktree(service, old_name)?;
         super::worktrees::ensure_branch_available(service, new_name, false)?;
-        let mut branch = find_branch_or(&service.repo, old_name, BranchType::Local)?;
-        branch
-            .rename(new_name, false)
-            .map_err(|e| wrap_git2_error(&format!("rename '{old_name}' to '{new_name}'"), e))?;
+        if !git2::Branch::name_is_valid(new_name).unwrap_or(false) {
+            return Err(GitError::InvalidBranchName(new_name.to_owned()));
+        }
+        let mut old = find_branch_or(&service.repo, old_name, BranchType::Local)?.into_reference();
+        let config = super::config_edit::LocalConfigEdit::begin(&service.repo)?;
+        config.change_branch_section(&service.repo, old_name, Some(new_name))?;
+        let new_ref = format!("refs/heads/{new_name}");
+        old.rename(
+            &new_ref,
+            false,
+            &format!("branch: renamed refs/heads/{old_name} to {new_ref}"),
+        )
+        .map_err(|e| wrap_git2_error(&format!("rename '{old_name}' to '{new_name}'"), e))?;
+        config.publish()?;
     }
 
     Ok(())
@@ -232,7 +244,7 @@ pub(super) fn delete_branch_all(
     }
     let repo = &service.repo;
     let local_ref = format!("refs/heads/{branch_name}");
-    let mut local = find_branch_or(repo, branch_name, BranchType::Local)?;
+    let local = find_branch_or(repo, branch_name, BranchType::Local)?;
     if current_branch_name(service).as_deref() == Some(branch_name) {
         return Err(GitError::CantDeleteHead(branch_name.to_owned()));
     }
@@ -256,14 +268,26 @@ pub(super) fn delete_branch_all(
             candidates.pop()
         }
     };
+    let config = super::config_edit::LocalConfigEdit::begin(repo)?;
+    config.change_branch_section(repo, branch_name, None)?;
+    let mut tx = repo
+        .transaction()
+        .map_err(|e| wrap_git2_error("prepare local branch deletion", e))?;
+    tx.lock_ref(&local_ref)
+        .map_err(|e| wrap_git2_error("lock local branch for deletion", e))?;
+    if repo.refname_to_id(&local_ref).ok() != local.get().target() {
+        return Err(GitError::Other(
+            "local branch changed before deletion".into(),
+        ));
+    }
+    tx.remove(&local_ref)
+        .map_err(|e| wrap_git2_error("prepare local branch deletion", e))?;
     if let Some(remote_ref) = target {
         delete_remote_branch_ref(service, &remote_ref)?;
     }
-    // The branch handle carries the original target. libgit2 checks it
-    // again when deleting the ref and removes the branch's configuration.
-    local
-        .delete()
-        .map_err(|e| wrap_git2_error("delete local branch", e))
+    tx.commit()
+        .map_err(|e| wrap_git2_error("delete local branch", e))?;
+    config.publish()
 }
 
 pub(super) fn checkout_branch(service: &mut GitService, branch_name: &str) -> Result<(), GitError> {
@@ -574,43 +598,14 @@ pub(super) fn remote_branch_destination(
 
 fn delete_remote_branch_ref(service: &GitService, remote_ref: &str) -> Result<(), GitError> {
     if let Some((remote, head_ref)) = remote_branch_destination(service, remote_ref)? {
-        push_delete_remote_branch(service, &remote, &head_ref)?;
+        let tracking = format!("refs/remotes/{remote_ref}");
+        let tip = service
+            .repo
+            .refname_to_id(&tracking)
+            .map_err(|e| wrap_git2_error("read selected remote branch", e))?;
+        return super::remote_refs::delete(service, &remote, &head_ref, tip);
     }
     delete_remote_tracking_branch_ref(service, remote_ref)
-}
-
-fn push_delete_remote_branch(
-    service: &GitService,
-    remote_name: &str,
-    remote_head_ref: &str,
-) -> Result<(), GitError> {
-    let repo_dir = command_dir(&service.repo)?;
-    let remote_branch_name = remote_head_ref
-        .strip_prefix("refs/heads/")
-        .unwrap_or(remote_head_ref);
-    let refspec = format!(":{remote_head_ref}");
-    let op = format!("push delete {remote_name}/{remote_branch_name}");
-    let output = spawn_git_command_with_timeout(
-        &repo_dir,
-        &["push", "--", remote_name, &refspec],
-        &op,
-        std::time::Duration::from_secs(300),
-    )
-    .map_err(|e| GitError::RemoteDeleteFailed {
-        remote: remote_name.to_string(),
-        branch: remote_branch_name.to_string(),
-        reason: e.to_string(),
-    })?;
-
-    if output.status.success() {
-        return Ok(());
-    }
-
-    Err(GitError::RemoteDeleteFailed {
-        remote: remote_name.to_string(),
-        branch: remote_branch_name.to_string(),
-        reason: process_output_detail(&output),
-    })
 }
 
 fn delete_remote_tracking_branch_ref(

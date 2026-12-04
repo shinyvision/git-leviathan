@@ -29,7 +29,6 @@ pub(super) fn rename(
         return Ok(());
     }
     let fetch_updates = renamed_fetch_specs(service, &remote_name, &old_ref, &new_ref)?;
-    let repo_dir = command_dir(&service.repo)?;
     let tracking_locals = local_branches_tracking(service, &tracking_ref)?;
     let staged = prepare_rename_config(
         service,
@@ -38,136 +37,216 @@ pub(super) fn rename(
         &fetch_updates,
         &tracking_locals,
     )?;
-    let urls = super::push::remote_urls(service, &remote_name, true)?;
-    let push = |destination: &str, from: &str, to: &str| {
-        let output = spawn_git_command_with_timeout(
-            &repo_dir,
-            &[
-                "push",
-                "--atomic",
-                &format!("--force-with-lease={from}:{tip}"),
-                &format!("--force-with-lease={to}:"),
-                "--",
-                destination,
-                &format!("{tip}:{to}"),
-                &format!(":{from}"),
-            ],
-            "rename remote branch",
-            std::time::Duration::from_secs(300),
-        )?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(GitError::Other(format!(
-                "remote rename failed: {}",
-                process_output_detail(&output)
-            )))
-        }
-    };
-    if urls.len() > 1 {
-        // A named multi-URL push updates local tracking refs as soon as the
-        // first endpoint accepts it. Keep those refs until every endpoint
-        // agrees so a later server rejection can be retried from the same row.
-        let pending = pending_destinations(&repo_dir, &urls, &old_ref, &new_ref, tip)?;
-        let tracking = prepare_tracking_refs(
-            service,
-            &remote_name,
-            &old_ref,
-            &new_ref,
-            tip,
-            &fetch_updates,
-        )?;
-        for (index, url) in pending.iter().enumerate() {
-            if let Err(failure) = push(url, &old_ref, &new_ref) {
-                let mut restored = 0;
-                for completed in pending[..index].iter().rev() {
-                    if push(completed, &new_ref, &old_ref).is_ok() {
-                        restored += 1;
-                    }
-                }
-                let detail = if index == 0 {
-                    "The local tracking branch is available for retry.".to_owned()
-                } else if restored == index {
-                    "Earlier pushes in this attempt have been rolled back.".to_owned()
-                } else {
-                    format!(
-                        "{} destination(s) already use the new name. Retry the rename to finish.",
-                        index - restored
-                    )
-                };
-                return Err(GitError::Other(format!("{failure}. {detail}")));
-            }
-        }
-        tracking
-            .commit()
-            .map_err(|e| wrap_git2_error("publish renamed tracking refs", e))?;
-    } else {
-        push(&remote_name, &old_ref, &new_ref)?;
-    }
-    for update in fetch_updates {
-        if let Some(destination) = update.tracking_ref {
-            // The push had only the old mapping available. Publish the
-            // confirmed tip when it did not create its new tracking ref.
-            match service.repo.find_reference(&destination) {
-                Ok(_) => (),
-                Err(e) if e.code() == git2::ErrorCode::NotFound => {
-                    service
-                        .repo
-                        .reference(&destination, tip, false, "remote rename")
-                        .map_err(|e| {
-                            wrap_git2_error("remote renamed but could not create tracking ref", e)
-                        })?;
-                }
-                Err(e) => return Err(wrap_git2_error("inspect renamed tracking ref", e)),
-            }
-        }
-    }
+    let tracking = prepare_tracking_refs(
+        service,
+        &remote_name,
+        &old_ref,
+        Some(&new_ref),
+        tip,
+        &fetch_updates,
+    )?;
+    change_servers(
+        service,
+        &[remote_name],
+        Some(&old_ref),
+        Some(&new_ref),
+        Some(tip),
+    )?;
+    tracking
+        .commit()
+        .map_err(|e| wrap_git2_error("publish renamed tracking refs", e))?;
     if let Some(config) = staged {
         config.publish()?;
     }
     Ok(())
 }
 
-fn pending_destinations<'a>(
-    repo_dir: &str,
-    urls: &'a [String],
-    old_ref: &str,
-    new_ref: &str,
+pub(super) fn delete(
+    service: &GitService,
+    remote: &str,
+    head_ref: &str,
     tip: git2::Oid,
-) -> Result<Vec<&'a String>, GitError> {
-    let mut pending = Vec::new();
+) -> Result<(), GitError> {
+    let tracking = prepare_tracking_refs(service, remote, head_ref, None, tip, &[])?;
+    change_servers(
+        service,
+        &[remote.to_owned()],
+        Some(head_ref),
+        None,
+        Some(tip),
+    )
+    .map_err(|e| GitError::RemoteDeleteFailed {
+        remote: remote.to_owned(),
+        branch: head_ref
+            .strip_prefix("refs/heads/")
+            .unwrap_or(head_ref)
+            .to_owned(),
+        reason: e.to_string(),
+    })?;
+    tracking
+        .commit()
+        .map_err(|e| wrap_git2_error("publish deleted tracking refs", e))
+}
+
+struct Destination {
+    url: String,
+    push_to: String,
+}
+
+pub(super) fn change_servers(
+    service: &GitService,
+    remotes: &[String],
+    old_ref: Option<&str>,
+    new_ref: Option<&str>,
+    expected: Option<git2::Oid>,
+) -> Result<(), GitError> {
+    let dir = command_dir(&service.repo)?;
+    let mut endpoints = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for url in urls.iter().filter(|url| seen.insert(*url)) {
+    for remote in remotes {
+        let urls = super::push::remote_urls(service, remote, true)?;
+        let named = urls.len() == 1;
+        for url in urls {
+            if seen.insert(url.clone()) {
+                let push_to = if named { remote.clone() } else { url.clone() };
+                endpoints.push(Destination { url, push_to });
+            }
+        }
+    }
+    if let [server] = endpoints.as_slice() {
+        let result = push_change(&dir, &server.push_to, old_ref, new_ref, expected);
+        if let (Err(_), Some(name), None) = (&result, old_ref, new_ref) {
+            // A stale local row may refer to a branch already deleted on the server.
+            // Git distinguishes an absent advertised ref (exit 2) from transport errors.
+            let check = spawn_git_command_with_timeout(
+                &dir,
+                &[
+                    "ls-remote",
+                    "--refs",
+                    "--exit-code",
+                    "--",
+                    &server.url,
+                    name,
+                ],
+                "check deleted remote reference",
+                std::time::Duration::from_secs(30),
+            );
+            if check.is_ok_and(|out| out.status.code() == Some(2)) {
+                return Ok(());
+            }
+        }
+        return result;
+    }
+    let mut pending = Vec::new();
+    for server in endpoints {
+        let mut args = vec!["ls-remote", "--refs", "--", &server.url];
+        args.extend(old_ref);
+        args.extend(new_ref);
         let out = spawn_git_command_with_timeout(
-            repo_dir,
-            &["ls-remote", "--refs", "--", url, old_ref, new_ref],
-            "check branch rename destination",
+            &dir,
+            &args,
+            "check remote reference",
             std::time::Duration::from_secs(300),
         )?;
         if !out.status.success() {
             return Err(GitError::Other(process_output_detail(&out)));
         }
         let listing = String::from_utf8_lossy(&out.stdout);
-        let advertised: std::collections::HashMap<_, _> = listing
+        let refs: std::collections::HashMap<_, _> = listing
             .lines()
             .filter_map(|line| line.split_once('\t'))
             .map(|(id, name)| (name, id))
             .collect();
-        let id = tip.to_string();
-        match (advertised.get(old_ref).copied(), advertised.get(new_ref).copied()) {
-                (Some(old), None) if old == id => pending.push(url),
-                (None, Some(new)) if new == id => (),
-                _ => return Err(GitError::Other(format!("a push destination has different revisions for '{old_ref}' or '{new_ref}'. Refresh the remote before renaming."))),
-            }
+        let lookup = |name| -> Result<Option<git2::Oid>, GitError> {
+            refs.get(name)
+                .map(|id| {
+                    git2::Oid::from_str(id)
+                        .map_err(|e| wrap_git2_error("read advertised reference", e))
+                })
+                .transpose()
+        };
+        let old = old_ref.map(lookup).transpose()?.flatten();
+        let new = new_ref.map(lookup).transpose()?.flatten();
+        if old.is_none() && new == expected.filter(|_| new_ref.is_some()) {
+            continue;
+        }
+        if new.is_some()
+            || (old_ref.is_some() && (old.is_none() || expected.is_some_and(|id| old != Some(id))))
+        {
+            return Err(GitError::Other(format!(
+                "a push destination has a different revision for '{}'. Refresh before retrying.",
+                old_ref.or(new_ref).unwrap_or_default()
+            )));
+        }
+        let tip = old
+            .or(expected)
+            .ok_or_else(|| GitError::Other("missing object for remote update".into()))?;
+        pending.push((server, tip));
     }
-    Ok(pending)
+    for (index, (server, tip)) in pending.iter().enumerate() {
+        if let Err(failure) = push_change(&dir, &server.push_to, old_ref, new_ref, Some(*tip)) {
+            let mut outstanding = 0;
+            for (applied, original) in pending[..index].iter().rev() {
+                if push_change(&dir, &applied.push_to, new_ref, old_ref, Some(*original)).is_err() {
+                    outstanding += 1;
+                }
+            }
+            let detail = if outstanding > 0 {
+                format!("The change remains applied at {outstanding} of the destinations. Retry to finish.")
+            } else if index > 0 {
+                "Earlier pushes in this attempt were rolled back.".to_owned()
+            } else {
+                "The operation can be retried.".to_owned()
+            };
+            return Err(GitError::Other(format!("{failure}. {detail}")));
+        }
+    }
+    Ok(())
+}
+
+fn push_change(
+    dir: &str,
+    destination: &str,
+    old: Option<&str>,
+    new: Option<&str>,
+    tip: Option<git2::Oid>,
+) -> Result<(), GitError> {
+    let mut args = vec!["push".to_owned()];
+    if old.is_some() && new.is_some() {
+        args.push("--atomic".into());
+    }
+    if let (Some(name), Some(id)) = (old, tip) {
+        args.push(format!("--force-with-lease={name}:{id}"));
+    }
+    if let Some(name) = new {
+        args.push(format!("--force-with-lease={name}:"));
+    }
+    args.extend(["--".to_owned(), destination.to_owned()]);
+    if let (Some(name), Some(id)) = (new, tip) {
+        args.push(format!("{id}:{name}"));
+    }
+    if let Some(name) = old {
+        args.push(format!(":{name}"));
+    }
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let out = spawn_git_command_with_timeout(
+        dir,
+        &args,
+        "update remote reference",
+        std::time::Duration::from_secs(300),
+    )?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(GitError::Other(process_output_detail(&out)))
+    }
 }
 
 fn prepare_tracking_refs<'a>(
     service: &'a GitService,
     remote_name: &str,
     old_ref: &str,
-    new_ref: &str,
+    new_ref: Option<&str>,
     tip: git2::Oid,
     fetch_updates: &[FetchSpecUpdate],
 ) -> Result<git2::Transaction<'a>, GitError> {
@@ -176,7 +255,9 @@ fn prepare_tracking_refs<'a>(
         .find_remote(remote_name)
         .map_err(|e| wrap_git2_error("find remote fetch mappings", e))?;
     let mut edits = std::collections::BTreeMap::new();
-    for (src, value) in [(old_ref, None), (new_ref, Some(tip))] {
+    for (src, value) in
+        std::iter::once((old_ref, None)).chain(new_ref.map(|name| (name, Some(tip))))
+    {
         for mapping in remote.refspecs().filter(|m| {
             m.direction() == git2::Direction::Fetch && m.dst().is_some() && m.src_matches(src)
         }) {
@@ -194,11 +275,11 @@ fn prepare_tracking_refs<'a>(
     let mut tracking = service
         .repo
         .transaction()
-        .map_err(|e| wrap_git2_error("start tracking ref rename", e))?;
+        .map_err(|e| wrap_git2_error("start tracking ref update", e))?;
     for (name, value) in edits {
         tracking
             .lock_ref(&name)
-            .map_err(|e| wrap_git2_error("lock tracking ref for rename", e))?;
+            .map_err(|e| wrap_git2_error("lock tracking ref for update", e))?;
         let actual = match service.repo.refname_to_id(&name) {
             Ok(oid) => Some(oid),
             Err(e) if e.code() == git2::ErrorCode::NotFound => None,
@@ -206,7 +287,7 @@ fn prepare_tracking_refs<'a>(
         };
         if actual.is_some_and(|id| id != tip) {
             return Err(GitError::Other(format!(
-                "tracking ref '{name}' changed before the rename"
+                "tracking ref '{name}' changed before the remote update"
             )));
         }
         if actual != value {
@@ -214,7 +295,7 @@ fn prepare_tracking_refs<'a>(
                 Some(id) => tracking.set_target(&name, id, None, "rename remote branch"),
                 None => tracking.remove(&name),
             }
-            .map_err(|e| wrap_git2_error("prepare tracking ref rename", e))?;
+            .map_err(|e| wrap_git2_error("prepare tracking ref update", e))?;
         }
     }
     Ok(tracking)
