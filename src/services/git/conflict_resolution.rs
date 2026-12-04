@@ -163,20 +163,28 @@ pub(super) fn resolve_modify_delete_conflict(
         )));
     }
 
-    match choice {
-        ModifyDeleteConflictChoice::DeleteFile => remove_workdir_file(service, file_path)?,
-        _ => {
+    let workdir = service
+        .repo
+        .workdir()
+        .ok_or_else(|| GitError::Other("repository has no working tree".into()))?;
+    working_tree::with_saved_paths(
+        workdir,
+        &[super::paths::native(file_path)],
+        |_| false,
+        || {
             let stage = match choice {
-                ModifyDeleteConflictChoice::KeepBase => "--stage=1",
-                _ if conflict.our.is_some() => "--stage=2",
-                _ => "--stage=3",
+                ModifyDeleteConflictChoice::DeleteFile => None,
+                ModifyDeleteConflictChoice::KeepBase => Some("--stage=1"),
+                _ if conflict.our.is_some() => Some("--stage=2"),
+                _ => Some("--stage=3"),
             };
-            // Let Git restore the entry type, executable bit and checkout filters.
-            working_tree::restore_index_file(service, file_path, Some(stage))?;
-        }
-    }
-
-    working_tree::mark_conflict_resolved(service, file_path)
+            if let Some(stage) = stage {
+                // Let Git restore the entry type, executable bit and checkout filters.
+                working_tree::restore_index_file(service, file_path, stage)?;
+            }
+            working_tree::update_index_paths(service, &["add", "--all"], &[file_path.to_owned()])
+        },
+    )
 }
 
 pub(super) fn save_conflict_resolution(
@@ -260,22 +268,6 @@ fn ensure_regular_file(path: &Path) -> Result<(), GitError> {
             "'{}' cannot be resolved as text. Resolve it in the worktree, then mark it resolved.",
             path.display()
         )))
-    }
-}
-
-fn remove_workdir_file(service: &GitService, file_path: &str) -> Result<(), GitError> {
-    let workdir = service
-        .repo
-        .workdir()
-        .ok_or_else(|| GitError::Other("repository has no working directory".to_string()))?;
-    let full_path = workdir.join(super::paths::native(file_path));
-    match std::fs::remove_file(&full_path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(GitError::Other(format!(
-            "failed to delete '{}': {err}",
-            file_path
-        ))),
     }
 }
 

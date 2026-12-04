@@ -34,6 +34,7 @@ pub(super) fn multi_commit_detail_panel_content<'a>(
     let width = screen.width;
     let count = screen.multi_commits.len();
     let multi_commits = screen.multi_commits;
+    let range = comparison_label(&multi_commits);
     let merged_diff = screen.merged_diff;
     let selected_file_path = screen.selected_file_path;
 
@@ -73,7 +74,7 @@ pub(super) fn multi_commit_detail_panel_content<'a>(
     let detail_col = column![
         count_bar(count),
         h_divider(),
-        heading(count),
+        heading(range),
         h_divider(),
         commit_and_file_sections,
     ]
@@ -90,6 +91,7 @@ pub(super) fn multi_commit_detail_panel_content<'a>(
 fn multi_commit_detail_panel_horizontal<'a>(screen: DetailViewModel<'a>) -> Element<'a, Message> {
     let count = screen.multi_commits.len();
     let multi_commits = screen.multi_commits;
+    let range = comparison_label(&multi_commits);
     let merged_diff = screen.merged_diff;
     let selected_file_path = screen.selected_file_path;
 
@@ -104,7 +106,7 @@ fn multi_commit_detail_panel_horizontal<'a>(screen: DetailViewModel<'a>) -> Elem
     let left_col = column![
         count_bar(count),
         h_divider(),
-        heading(count),
+        heading(range),
         h_divider(),
         commit_list_container
     ]
@@ -142,19 +144,35 @@ fn count_bar<'a>(count: usize) -> Element<'a, Message> {
     .into()
 }
 
-fn heading<'a>(count: usize) -> Element<'a, Message> {
-    container(
-        text(format!("Viewing merged diff of {} commits", count))
-            .size(theme::FONT_MD)
-            .style(style::primary_text),
+fn comparison_label(commits: &[&Commit]) -> String {
+    // Match the exact tree endpoints used for the file list and previews.
+    let mut selected = commits
+        .iter()
+        .filter(|c| c.kind != crate::core::CommitKind::Dirty);
+    let Some(newest) = selected.next() else {
+        return "Changes".into();
+    };
+    let oldest = selected.next_back().unwrap_or(newest);
+    let base = oldest
+        .parent_hashes
+        .first()
+        .map(|hash| hash.chars().take(7).collect::<String>())
+        .unwrap_or_else(|| "empty tree".into());
+    format!(
+        "Changes from {base} to {}",
+        newest.hash.chars().take(7).collect::<String>()
     )
-    .padding(Padding {
-        top: 10.0,
-        right: 10.0,
-        bottom: 6.0,
-        left: 10.0,
-    })
-    .into()
+}
+
+fn heading<'a>(range: String) -> Element<'a, Message> {
+    container(text(range).size(theme::FONT_MD).style(style::primary_text))
+        .padding(Padding {
+            top: 10.0,
+            right: 10.0,
+            bottom: 6.0,
+            left: 10.0,
+        })
+        .into()
 }
 
 fn scrollable_commit_rows<'a>(
@@ -197,7 +215,7 @@ fn merged_stats_and_files<'a>(
 ) -> (Element<'a, Message>, Element<'a, Message>) {
     let Some(merged) = merged_diff else {
         let loading = container(
-            text("Loading merged diff…")
+            text("Loading changes…")
                 .size(theme::FONT_SM)
                 .style(style::dim_text),
         )
@@ -222,6 +240,11 @@ fn merged_stats_and_files<'a>(
             .size(theme::FONT_SM)
             .style(|_: &Theme| text::Style {
                 color: Some(theme::ACCENT_GREEN),
+            }),
+        text(format!("  − {} removed", merged.deleted_count))
+            .size(theme::FONT_SM)
+            .style(|_: &Theme| text::Style {
+                color: Some(theme::ACCENT_RED),
             }),
         horizontal_space(),
     ]

@@ -462,16 +462,13 @@ pub(super) fn unstage_all_dirty_changes(service: &mut GitService) -> Result<(), 
 pub(super) fn restore_index_file(
     service: &GitService,
     path: &str,
-    stage: Option<&str>,
+    stage: &str,
 ) -> Result<(), GitError> {
     let mut command = std::process::Command::new("git");
     command
         .current_dir(command_dir(&service.repo)?)
         .args(["checkout-index", "--force"]);
-    command
-        .args(stage)
-        .arg("--")
-        .arg(super::paths::native(path));
+    command.arg(stage).arg("--").arg(super::paths::native(path));
     let output = spawn_program(command, &[], "restore indexed file")?;
     if output.status.success() {
         Ok(())
@@ -536,24 +533,145 @@ pub(super) fn discard_file(service: &mut GitService, path: &str) -> Result<(), G
         }
     }
     overlaps_other_rows(&service.repo, &paths, true)?;
-    update_index_paths(service, &["reset", "--quiet"], &paths)?;
-    for path in &paths {
-        let in_head = head_tree
-            .as_ref()
-            .and_then(|tree| tree.get_path(&super::paths::native(path)).ok())
-            .is_some();
+    let workdir = service
+        .repo
+        .workdir()
+        .ok_or_else(|| GitError::Other("repository has no working tree".into()))?;
+    let tree_id = match head_tree.as_ref() {
+        Some(tree) => tree.id(),
+        None => service
+            .repo
+            .treebuilder(None)
+            .and_then(|b| b.write())
+            .map_err(|e| wrap_git2_error("prepare empty tree", e))?,
+    }
+    .to_string();
+    let restore = paths
+        .iter()
+        .filter(|name| {
+            head_tree
+                .as_ref()
+                .is_some_and(|tree| tree.get_path(&super::paths::native(name)).is_ok())
+        })
+        .cloned()
+        .collect::<Vec<_>>();
 
-        if in_head {
-            restore_index_file(service, path, None)?;
-        } else if let Some(workdir) = service.repo.workdir() {
-            let full = workdir.join(super::paths::native(path));
-            if full.symlink_metadata().is_ok() {
-                std::fs::remove_file(&full)
-                    .map_err(|e| GitError::Other(format!("failed to delete '{}': {e}", path)))?;
+    let files = paths
+        .iter()
+        .map(|name| super::paths::native(name))
+        .collect::<Vec<_>>();
+    with_saved_paths(
+        workdir,
+        &files,
+        |_| false,
+        || {
+            update_index_paths(
+                service,
+                &[
+                    "restore",
+                    "--worktree",
+                    "--no-recurse-submodules",
+                    "--source",
+                    &tree_id,
+                ],
+                &restore,
+            )?;
+            update_index_paths(service, &["reset", "--quiet", &tree_id], &paths)
+        },
+    )
+}
+
+/// Git unlinks destinations before running checkout filters. Save the original
+/// entries until every checkout and index update has succeeded.
+pub(super) fn with_saved_paths(
+    workdir: &Path,
+    paths: &[std::path::PathBuf],
+    allow_directory: impl Fn(&Path) -> bool,
+    operation: impl FnOnce() -> Result<(), GitError>,
+) -> Result<(), GitError> {
+    let scratch = tempfile::Builder::new()
+        .prefix(".git-leviathan-discard-")
+        .tempdir_in(workdir)
+        .map_err(|e| GitError::Other(format!("prepare discard: {e}")))?;
+    let mut originals = Vec::new();
+    let result = (|| {
+        for (i, relative) in paths.iter().enumerate() {
+            for parent in relative
+                .ancestors()
+                .skip(1)
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                if workdir
+                    .join(parent)
+                    .symlink_metadata()
+                    .is_ok_and(|m| !m.is_dir())
+                {
+                    return Err(GitError::Other(format!(
+                        "move '{}' before restoring '{}'",
+                        parent.display(),
+                        relative.display()
+                    )));
+                }
+            }
+            let path = workdir.join(relative);
+            let saved = scratch.path().join(i.to_string());
+            let backup = match std::fs::rename(&path, &saved) {
+                Ok(()) => Some(saved),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(GitError::Other(format!(
+                        "back up '{}': {e}",
+                        path.display()
+                    )))
+                }
+            };
+            let unexpected_dir = backup.as_ref().is_some_and(|p| {
+                p.symlink_metadata().is_ok_and(|m| m.is_dir()) && !allow_directory(relative)
+            });
+            originals.push((path, backup));
+            if unexpected_dir {
+                return Err(GitError::Other(format!(
+                    "move directory '{}' before discarding this file",
+                    relative.display()
+                )));
             }
         }
+        operation()
+    })();
+    if let Err(failure) = result {
+        let mut errors = Vec::new();
+        for (i, (path, backup)) in originals.into_iter().enumerate().rev() {
+            // Moving aside a partially checked out directory also handles a
+            // file-to-directory replacement without traversing it.
+            let partial = scratch.path().join(format!("partial-{i}"));
+            if let Err(e) = std::fs::rename(&path, partial) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    errors.push(format!("clear '{}': {e}", path.display()));
+                    continue;
+                }
+            }
+            if let Some(backup) = backup {
+                let restored = std::fs::create_dir_all(path.parent().unwrap_or(workdir))
+                    .and_then(|_| std::fs::rename(&backup, &path));
+                if let Err(e) = restored {
+                    errors.push(format!(
+                        "restore '{}' from '{}': {e}",
+                        path.display(),
+                        backup.display()
+                    ));
+                }
+            }
+        }
+        if !errors.is_empty() {
+            let kept = scratch.keep();
+            return Err(GitError::Other(format!(
+                "{failure}. Recovery files in '{}'. {}",
+                kept.display(),
+                errors.join(". ")
+            )));
+        }
+        return Err(failure);
     }
-
     Ok(())
 }
 
@@ -601,14 +719,14 @@ fn protect_ignored_files(
 /// A hard reset or stash can remove an obstructing directory before Git
 /// clean gets a chance to protect its ignored files and nested repositories.
 pub(super) fn protect_checkout_obstructions(service: &GitService) -> Result<(), GitError> {
-    let Some(head) = head_object(service)? else {
-        return Ok(());
-    };
-    let tree = head
-        .peel_to_tree()
+    let tree = head_object(service)?
+        .map(|head| head.peel_to_tree())
+        .transpose()
         .map_err(|e| wrap_git2_error("read checkout tree", e))?;
     let dir = command_dir(&service.repo)?;
-    protect_ignored_files(&dir, &tree, true)?;
+    if let Some(tree) = tree.as_ref() {
+        protect_ignored_files(&dir, tree, true)?;
+    }
     let mut inspected = std::collections::HashSet::new();
     for row in native_status(&service.repo, false)? {
         let path = super::paths::native(row.path.trim_end_matches('/'));
@@ -616,10 +734,11 @@ pub(super) fn protect_checkout_obstructions(service: &GitService) -> Result<(), 
             if !inspected.insert(relative.to_owned()) {
                 continue;
             }
-            let Ok(entry) = tree.get_path(relative) else {
-                continue;
-            };
-            if entry.kind() == Some(git2::ObjectType::Commit) {
+            let kind = tree
+                .as_ref()
+                .and_then(|t| t.get_path(relative).ok())
+                .and_then(|e| e.kind());
+            if kind == Some(git2::ObjectType::Commit) {
                 continue;
             }
             let full = std::path::Path::new(&dir).join(relative);
@@ -630,7 +749,7 @@ pub(super) fn protect_checkout_obstructions(service: &GitService) -> Result<(), 
             // recursively, so a repository deeper inside it is also at risk.
             let mut queue = vec![full];
             while let Some(folder) = queue.pop() {
-                if folder.join(".git").symlink_metadata().is_ok()
+                if (kind.is_some() && folder.join(".git").symlink_metadata().is_ok())
                     || (folder.join("HEAD").is_file()
                         && folder.join("objects").is_dir()
                         && git2::Repository::open_bare(&folder).is_ok())
@@ -640,7 +759,7 @@ pub(super) fn protect_checkout_obstructions(service: &GitService) -> Result<(), 
                         folder.display()
                     )));
                 }
-                if entry.kind() != Some(git2::ObjectType::Tree) {
+                if kind == Some(git2::ObjectType::Blob) {
                     let entries = std::fs::read_dir(&folder).map_err(|e| {
                         GitError::Other(format!("inspect '{}': {e}", folder.display()))
                     })?;
@@ -663,28 +782,122 @@ pub(super) fn protect_checkout_obstructions(service: &GitService) -> Result<(), 
 
 pub(super) fn discard_all_dirty_changes(service: &mut GitService) -> Result<(), GitError> {
     let repo_dir = command_dir(&service.repo)?;
-    let args: &[&str] = if head_object(service)?.is_some() {
-        protect_checkout_obstructions(service)?;
-        &["reset", "--hard", "--no-recurse-submodules", "HEAD"]
-    } else {
-        &["read-tree", "--empty"]
-    };
-    let output = spawn_git_command(&repo_dir, args, "discard changes")?;
-    if !output.status.success() {
-        return Err(GitError::Other(process_output_detail(&output)));
+    protect_checkout_obstructions(service)?;
+    let workdir = Path::new(&repo_dir);
+    let tree = head_object(service)?
+        .map(|head| head.peel_to_tree())
+        .transpose()
+        .map_err(|e| wrap_git2_error("read discard tree", e))?;
+    let mut paths: Vec<_> = native_status(&service.repo, false)?
+        .into_iter()
+        .map(|r| super::paths::native(r.path.trim_end_matches('/')))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    let mut roots = std::collections::BTreeSet::new();
+    for path in paths {
+        // A replaced parent covers its descendants. Never follow a worktree
+        // symlink, including when a tracked descendant is reported deleted.
+        if path.ancestors().skip(1).any(|p| {
+            roots.contains(p)
+                || workdir
+                    .join(p)
+                    .symlink_metadata()
+                    .is_ok_and(|m| !m.is_dir())
+        }) {
+            continue;
+        }
+        let kind = tree
+            .as_ref()
+            .and_then(|t| t.get_path(&path).ok())
+            .and_then(|e| e.kind());
+        if kind == Some(git2::ObjectType::Commit)
+            || (workdir
+                .join(&path)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir())
+                && kind != Some(git2::ObjectType::Blob))
+        {
+            continue;
+        }
+        roots.insert(path);
     }
-    // Ask Git which paths are still untracked after restoring the index.
-    // It also knows how to preserve ignored files and nested repositories.
-    let output = spawn_git_command(&repo_dir, &["clean", "-fd"], "discard untracked files")?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(GitError::Other(process_output_detail(&output)))
+    let paths = roots.into_iter().collect::<Vec<_>>();
+    with_saved_paths(
+        workdir,
+        &paths,
+        |p| {
+            tree.as_ref()
+                .and_then(|t| t.get_path(p).ok())
+                .is_some_and(|e| e.kind() == Some(git2::ObjectType::Blob))
+        },
+        || {
+            let args: &[&str] = if tree.is_some() {
+                &["reset", "--hard", "--no-recurse-submodules", "HEAD"]
+            } else {
+                &["read-tree", "--empty"]
+            };
+            let output = spawn_git_command(&repo_dir, args, "discard changes")?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(GitError::Other(process_output_detail(&output)))
+            }
+        },
+    )?;
+    // Only prune directories emptied by discarding these files. Re-reading
+    // ignore rules after resetting .gitignore could delete unrelated drafts.
+    for path in paths.iter().rev() {
+        for parent in path
+            .ancestors()
+            .skip(1)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            if std::fs::remove_dir(workdir.join(parent)).is_err() {
+                break;
+            }
+        }
     }
+    Ok(())
 }
 
 pub(super) fn mark_conflict_resolved(service: &mut GitService, path: &str) -> Result<(), GitError> {
-    update_index_paths(service, &["add", "--all"], &[path.to_owned()])
+    stage_resolutions(service, &[path.to_owned()])
+}
+
+fn stage_resolutions(service: &GitService, paths: &[String]) -> Result<(), GitError> {
+    let dir = service
+        .repo
+        .workdir()
+        .ok_or_else(|| GitError::Other("repository has no working tree".into()))?;
+    let mut deletions = Vec::new();
+    let mut files = Vec::new();
+    for path in paths {
+        let directory = dir
+            .join(super::paths::native(path))
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir());
+        if directory
+            && !super::helpers::index_stages(&service.repo, path)?
+                .iter()
+                .flatten()
+                .any(|(_, mode)| *mode == 0o160000)
+        {
+            // The conflicted file was deleted. Children of this directory
+            // are separate changes and may contain private, untracked work.
+            deletions.push(path.clone());
+        } else {
+            files.push(path.clone());
+        }
+    }
+    stage_files(service, &files)?;
+    if !deletions.is_empty() {
+        let mut git = std::process::Command::new("git");
+        git.current_dir(dir)
+            .args(["update-index", "--force-remove", "-z", "--stdin"]);
+        run_index_paths(git, &deletions)?;
+    }
+    Ok(())
 }
 
 pub(super) fn mark_all_conflicts_resolved(service: &mut GitService) -> Result<(), GitError> {
@@ -700,7 +913,7 @@ pub(super) fn mark_all_conflicts_resolved(service: &mut GitService) -> Result<()
     }
     paths.sort_unstable();
     paths.dedup();
-    stage_files(service, &paths)
+    stage_resolutions(service, &paths)
 }
 
 pub(super) fn dirty_diff_old_path(
@@ -835,6 +1048,143 @@ mod tests {
             .unwrap();
         assert_eq!(index.len(), 1);
         assert!(index.get_path(Path::new("final.txt"), 0).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_discards_restore_both_drafts_and_untracked_files() {
+        let (temp, repo) = init_test_repo("failed_checkout");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        write_file(&temp.path, ".gitattributes", "tracked.txt filter=demo\n");
+        commit_all(&repo, "filter tracked file");
+        let mut config = repo.config().unwrap();
+        config.set_str("filter.demo.clean", "cat").unwrap();
+        config.set_str("filter.demo.smudge", "false").unwrap();
+        config.set_bool("filter.demo.required", true).unwrap();
+        write_file(&temp.path, "tracked.txt", "staged draft");
+        service.stage_file("tracked.txt").unwrap();
+        write_file(&temp.path, "tracked.txt", "working draft");
+        write_file(&temp.path, "a-note", "untracked draft");
+        for all in [false, true] {
+            let result = if all {
+                service.discard_all_dirty_changes()
+            } else {
+                service.discard_file("tracked.txt")
+            };
+            assert!(result.unwrap_err().to_string().contains("smudge"));
+            assert_eq!(
+                std::fs::read(temp.path.join("tracked.txt")).unwrap(),
+                b"working draft"
+            );
+            assert_eq!(
+                std::fs::read(temp.path.join("a-note")).unwrap(),
+                b"untracked draft"
+            );
+            let index =
+                spawn_git_command(temp.path_str(), &["show", ":tracked.txt"], "inspect index")
+                    .unwrap();
+            assert!(index.status.success());
+            assert_eq!(index.stdout, b"staged draft");
+        }
+        config.set_str("filter.demo.smudge", "cat").unwrap();
+        service.discard_all_dirty_changes().unwrap();
+        assert_eq!(
+            std::fs::read(temp.path.join("tracked.txt")).unwrap(),
+            b"base\n"
+        );
+        assert!(!temp.path.join("a-note").exists());
+    }
+
+    #[test]
+    fn discard_does_not_reinterpret_removed_ignore_rules() {
+        let (temp, _) = init_test_repo("discard_ignore_rules");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        write_file(&temp.path, ".gitignore", "kept/draft\n");
+        write_file(&temp.path, "kept/draft", "ignored at confirmation");
+        write_file(&temp.path, "kept/other", "untracked at confirmation");
+        service.discard_all_dirty_changes().unwrap();
+        assert_eq!(
+            std::fs::read(temp.path.join("kept/draft")).unwrap(),
+            b"ignored at confirmation"
+        );
+        assert!(!temp.path.join("kept/other").exists());
+        assert!(!temp.path.join(".gitignore").exists());
+    }
+
+    #[test]
+    fn discard_preserves_an_independent_bare_repository_with_or_without_outer_history() {
+        for has_head in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let outer = git2::Repository::init(temp.path()).unwrap();
+            if has_head {
+                write_file(temp.path(), "outer", "outer history");
+                commit_all(&outer, "outer history");
+            }
+            let bare = temp.path().join("scratch/independent.git");
+            let nested = git2::Repository::init_bare(&bare).unwrap();
+            let tree = nested.treebuilder(None).unwrap().write().unwrap();
+            let sig = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+            let id = nested
+                .commit(
+                    Some("HEAD"),
+                    &sig,
+                    &sig,
+                    "unique history",
+                    &nested.find_tree(tree).unwrap(),
+                    &[],
+                )
+                .unwrap();
+            let mut service = GitService::open(temp.path().to_str().unwrap()).unwrap();
+            assert!(service.discard_all_dirty_changes().is_err());
+            if has_head {
+                assert!(service.create_stash(None).is_err());
+            }
+            assert_eq!(
+                git2::Repository::open_bare(&bare)
+                    .unwrap()
+                    .refname_to_id("HEAD")
+                    .unwrap(),
+                id
+            );
+        }
+    }
+
+    #[test]
+    fn resolving_a_deleted_file_does_not_stage_a_replacement_directory() {
+        for all in [false, true] {
+            let (temp, repo) = init_test_repo("resolve_replacement_dir");
+            let branch = repo.head().unwrap().shorthand().unwrap().to_string();
+            crate::services::test_support::configure_test_signature(&repo);
+            let mut service = GitService::open(temp.path_str()).unwrap();
+            for args in [vec!["switch", "-c", "side"], vec!["switch", &branch]] {
+                assert!(spawn_git_command(temp.path_str(), &args, "switch branch")
+                    .unwrap()
+                    .status
+                    .success());
+                write_file(&temp.path, "tracked.txt", args.last().unwrap());
+                commit_all(&repo, "edit");
+            }
+            assert!(
+                !spawn_git_command(temp.path_str(), &["merge", "side"], "make conflict")
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            std::fs::remove_file(temp.path.join("tracked.txt")).unwrap();
+            write_file(&temp.path, "tracked.txt/private", "draft");
+            if all {
+                service.mark_all_conflicts_resolved().unwrap();
+            } else {
+                service.mark_conflict_resolved("tracked.txt").unwrap();
+            }
+            let dirty = service.load_dirty_snapshot().unwrap();
+            assert!(dirty.conflicted_files.is_empty());
+            assert_eq!(dirty.staged_files.len(), 1);
+            assert_eq!(dirty.staged_files[0].path, "tracked.txt");
+            assert_eq!(dirty.staged_files[0].kind, ChangeKind::Deleted);
+            assert_eq!(dirty.unstaged_files.len(), 1);
+            assert_eq!(dirty.unstaged_files[0].path, "tracked.txt/private");
+        }
     }
 
     #[test]
