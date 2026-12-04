@@ -57,6 +57,31 @@ impl<'a> BranchRewrite<'a> {
         mut rewritten: Vec<(Oid, Oid)>,
         operation: &str,
     ) -> Result<(), GitError> {
+        let config = super::process::spawn_git_command(
+            &super::helpers::command_dir(self.repo)?,
+            &["config", "--type=bool", "--get", "commit.gpgSign"],
+            "read commit signing setting",
+        )?;
+        let sign = match config.status.code() {
+            Some(0) => config.stdout.starts_with(b"true"),
+            Some(1) => false,
+            _ => {
+                return Err(GitError::Other(super::helpers::process_output_detail(
+                    &config,
+                )))
+            }
+        };
+        let finalize = |id| {
+            if sign {
+                sign_commit(self.repo, id)
+            } else {
+                Ok(id)
+            }
+        };
+        let new = finalize(new)?;
+        for pair in &mut rewritten {
+            pair.1 = new;
+        }
         let oldest = rewritten.first().map(|pair| pair.0).unwrap_or(old);
         let mut replacements = HashMap::from([(old, new)]);
         if old != self.tip {
@@ -91,6 +116,7 @@ impl<'a> BranchRewrite<'a> {
                 let replacement = odb
                     .write(ObjectType::Commit, &bytes)
                     .map_err(|e| wrap_git2_error("write descendant", e))?;
+                let replacement = finalize(replacement)?;
                 replacements.insert(id, replacement);
                 rewritten.push((id, replacement));
             }
@@ -138,6 +164,79 @@ impl<'a> BranchRewrite<'a> {
     }
 }
 
+/// Delegate signing to Git so the configured GPG, X.509 or SSH signer is
+/// used. All objects are prepared before the branch is updated.
+fn sign_commit(repo: &Repository, id: Oid) -> Result<Oid, GitError> {
+    let commit = repo
+        .find_commit(id)
+        .map_err(|e| wrap_git2_error("read commit to sign", e))?;
+    let header = commit.raw_header_bytes();
+    if header
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .any(|line| {
+            ![
+                b"tree ".as_slice(),
+                b"parent ",
+                b"author ",
+                b"committer ",
+                b"encoding ",
+            ]
+            .iter()
+            .any(|key| line.starts_with(key))
+        })
+    {
+        return Err(GitError::Other(
+            "cannot re-sign a commit with additional headers without losing its metadata".into(),
+        ));
+    }
+    let mut git = std::process::Command::new("git");
+    git.current_dir(super::helpers::command_dir(repo)?)
+        .arg("-c")
+        .arg(format!(
+            "i18n.commitEncoding={}",
+            commit.message_encoding().unwrap_or("UTF-8")
+        ))
+        .args(["commit-tree", "-S", &commit.tree_id().to_string()]);
+    for parent in commit.parent_ids() {
+        git.arg("-p").arg(parent.to_string());
+    }
+    for (role, person) in [
+        ("AUTHOR", commit.author()),
+        ("COMMITTER", commit.committer()),
+    ] {
+        let when = person.when();
+        let minutes = when.offset_minutes().unsigned_abs();
+        let date = format!(
+            "@{} {}{:02}{:02}",
+            when.seconds(),
+            when.sign(),
+            minutes / 60,
+            minutes % 60
+        );
+        #[cfg(unix)]
+        let identity = |bytes: &[u8]| -> std::ffi::OsString {
+            std::os::unix::ffi::OsStringExt::from_vec(bytes.to_vec())
+        };
+        #[cfg(not(unix))]
+        let identity =
+            |bytes: &[u8]| std::ffi::OsString::from(String::from_utf8_lossy(bytes).as_ref());
+        git.env(format!("GIT_{role}_NAME"), identity(person.name_bytes()))
+            .env(format!("GIT_{role}_EMAIL"), identity(person.email_bytes()))
+            .env(format!("GIT_{role}_DATE"), date);
+    }
+    let output =
+        super::process::spawn_program(git, commit.message_bytes(), "sign rewritten commit")?;
+    if !output.status.success() {
+        return Err(GitError::Other(format!(
+            "sign rewritten commit: {}",
+            super::helpers::process_output_detail(&output)
+        )));
+    }
+    Oid::from_str(String::from_utf8_lossy(&output.stdout).trim())
+        .map_err(|e| wrap_git2_error("read signed commit id", e))
+}
+
 // Operate on the header only. Messages and identities may use a legacy encoding.
 // Commit signatures cover the original parents and cannot be carried forward.
 fn replace_parents(data: &[u8], replacements: &HashMap<Oid, Oid>) -> Result<Vec<u8>, GitError> {
@@ -181,6 +280,30 @@ mod tests {
         checkout_branch_for_setup, commit_all, configure_test_signature, create_branch,
         init_test_repo, write_file,
     };
+
+    #[test]
+    fn signing_failure_keeps_the_entire_branch_at_its_original_tip() {
+        let (temp, repo) = init_test_repo("rewrite_sign_failure");
+        configure_test_signature(&repo);
+        let root = repo.head().unwrap().target().unwrap();
+        write_file(&temp.path, "later", "later change");
+        let later = commit_all(&repo, "later");
+        let mut config = repo.config().unwrap();
+        config.set_bool("commit.gpgSign", true).unwrap();
+        config.set_str("gpg.format", "ssh").unwrap();
+        config
+            .set_str(
+                "user.signingKey",
+                temp.path.join("missing-key").to_str().unwrap(),
+            )
+            .unwrap();
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let error = service
+            .reword_commit(&root.to_string(), "updated")
+            .unwrap_err();
+        assert!(error.to_string().contains("sign rewritten commit"));
+        assert_eq!(repo.head().unwrap().target(), Some(later));
+    }
 
     #[test]
     fn reword_preserves_merge_tree_both_parents_and_staged_changes() {

@@ -61,6 +61,7 @@ fn stash_index(reflog: &git2::Reflog, hash: &str) -> Result<usize, GitError> {
 }
 
 pub(super) fn create_stash(service: &GitService, message: Option<&str>) -> Result<(), GitError> {
+    super::working_tree::protect_checkout_obstructions(service)?;
     let repo_dir = command_dir(&service.repo)?;
     let mut args: Vec<&str> = vec!["stash", "push", "--include-untracked"];
     if let Some(message) = message.map(str::trim).filter(|m| !m.is_empty()) {

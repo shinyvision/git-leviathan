@@ -224,22 +224,16 @@ impl InPlaceBaseline {
                     .map_err(|e| super::helpers::wrap_git2_error("parse original tree", e))?,
             )
             .map_err(|e| super::helpers::wrap_git2_error("open original tree", e))?;
-        let mut index = service
-            .repo
-            .index()
-            .map_err(|e| super::helpers::wrap_git2_error("open index", e))?;
-        index
-            .read(true)
-            .map_err(|e| super::helpers::wrap_git2_error("refresh index", e))?;
-        let present: Vec<_> = paths
-            .iter()
-            .filter(|name| {
-                let path = super::paths::native(name);
-                tree.get_path(&path).is_ok()
-                    || (0..=3).any(|stage| index.get_path(&path, stage).is_some())
-            })
-            .cloned()
-            .collect();
+        let mut present = Vec::new();
+        for name in paths {
+            if tree.get_path(&super::paths::native(name)).is_ok()
+                || super::helpers::index_stages(&service.repo, name)?
+                    .iter()
+                    .any(Option::is_some)
+            {
+                present.push(name.clone());
+            }
+        }
         super::working_tree::update_index_paths(
             service,
             &[

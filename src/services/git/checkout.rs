@@ -303,7 +303,7 @@ pub(super) fn checkout_branch(service: &mut GitService, branch_name: &str) -> Re
         .refname_to_id(&format!("refs/heads/{branch_name}"))
         .map_err(|e| wrap_git2_error("read checkout target", e))?;
     let previous = hooks::head_commit(&service.repo);
-    let stash = if previous.is_zero() {
+    let stash = if previous.is_zero() || same_checkout_tree(&service.repo, previous, target) {
         None
     } else {
         maybe_stash_workdir(service, "before checkout")?
@@ -745,6 +745,14 @@ fn delete_remote_tracking_branch_ref(
         .map_err(|e| wrap_git2_error(&format!("delete remote branch '{remote_ref}'"), e))
 }
 
+fn same_checkout_tree(repo: &git2::Repository, a: Oid, b: Oid) -> bool {
+    a == b
+        || repo
+            .find_commit(a)
+            .and_then(|a| repo.find_commit(b).map(|b| a.tree_id() == b.tree_id()))
+            .unwrap_or(false)
+}
+
 /// Lock the refs before updating the index or writing files. Native Git's
 /// two-tree checkout honors sparse-checkout and configured checkout filters.
 fn checkout_tip(
@@ -779,15 +787,15 @@ fn checkout_tip(
         tx.set_target(&destination, target, None, operation)
             .map_err(|e| wrap_git2_error("prepare branch update", e))?;
     }
-    let old = match repo.head() {
+    let old_id = match repo.head() {
         Ok(head) => head.peel_to_commit().map(|commit| commit.id()),
         Err(e) if e.code() == git2::ErrorCode::UnbornBranch => {
             repo.treebuilder(None).and_then(|tree| tree.write())
         }
         Err(e) => Err(e),
     }
-    .map_err(|e| wrap_git2_error("read previous checkout", e))?
-    .to_string();
+    .map_err(|e| wrap_git2_error("read previous checkout", e))?;
+    let old = old_id.to_string();
     if current != Some(&destination) {
         let previous = current
             .and_then(|name| name.strip_prefix("refs/heads/"))
@@ -810,9 +818,14 @@ fn checkout_tip(
             })
         }
     };
-    update_tree(&old, &new)?;
+    let move_files = !same_checkout_tree(repo, old_id, target);
+    if move_files {
+        update_tree(&old, &new)?;
+    }
     if let Err(error) = tx.commit() {
-        update_tree(&new, &old)?;
+        if move_files {
+            update_tree(&new, &old)?;
+        }
         return Err(wrap_git2_error("finish checkout", error));
     }
     Ok(())
@@ -857,7 +870,11 @@ fn checkout_remote_tip(
     {
         return Err(GitError::Other("branch changed before fast-forward".into()));
     }
-    let stash = maybe_stash_workdir(service, &context)?;
+    let stash = if previous.is_zero() || same_checkout_tree(&service.repo, previous, remote_oid) {
+        None
+    } else {
+        maybe_stash_workdir(service, &context)?
+    };
     let result = checkout_tip(service, branch_name, expected, remote_oid, operation);
     restore_stash(service, stash, &context);
     result?;

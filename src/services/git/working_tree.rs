@@ -581,7 +581,7 @@ fn protect_ignored_files(
             if let Ok(entry) = tree.get_path(ancestor) {
                 if entry.kind() != Some(git2::ObjectType::Tree) || (!directory && ancestor == path)
                 {
-                    return Err(GitError::Other(format!("move ignored path '{name}' before discarding changes; restoring HEAD would overwrite it")));
+                    return Err(GitError::Other(format!("move ignored path '{name}' before restoring HEAD; the operation would overwrite it")));
                 }
                 if collapse_dirs && directory && ancestor == path {
                     // Expand only when an ignored directory overlaps a tree
@@ -595,14 +595,74 @@ fn protect_ignored_files(
     Ok(())
 }
 
+/// A hard reset or stash can remove an obstructing directory before Git
+/// clean gets a chance to protect its ignored files and nested repositories.
+pub(super) fn protect_checkout_obstructions(service: &GitService) -> Result<(), GitError> {
+    let Some(head) = head_object(service)? else {
+        return Ok(());
+    };
+    let tree = head
+        .peel_to_tree()
+        .map_err(|e| wrap_git2_error("read checkout tree", e))?;
+    let dir = command_dir(&service.repo)?;
+    protect_ignored_files(&dir, &tree, true)?;
+    let mut inspected = std::collections::HashSet::new();
+    for row in native_status(&service.repo, false)? {
+        let path = super::paths::native(row.path.trim_end_matches('/'));
+        for relative in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            if !inspected.insert(relative.to_owned()) {
+                continue;
+            }
+            let Ok(entry) = tree.get_path(relative) else {
+                continue;
+            };
+            if entry.kind() == Some(git2::ObjectType::Commit) {
+                continue;
+            }
+            let full = std::path::Path::new(&dir).join(relative);
+            if !full.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            // A directory that replaces a tracked file will be removed
+            // recursively, so a repository deeper inside it is also at risk.
+            let mut queue = vec![full];
+            while let Some(folder) = queue.pop() {
+                if folder.join(".git").symlink_metadata().is_ok()
+                    || (folder.join("HEAD").is_file()
+                        && folder.join("objects").is_dir()
+                        && git2::Repository::open_bare(&folder).is_ok())
+                {
+                    return Err(GitError::Other(format!(
+                        "move the nested Git repository at '{}' before restoring this working tree",
+                        folder.display()
+                    )));
+                }
+                if entry.kind() != Some(git2::ObjectType::Tree) {
+                    let entries = std::fs::read_dir(&folder).map_err(|e| {
+                        GitError::Other(format!("inspect '{}': {e}", folder.display()))
+                    })?;
+                    for child in entries {
+                        let child = child.map_err(|e| GitError::Other(e.to_string()))?;
+                        if child
+                            .file_type()
+                            .map_err(|e| GitError::Other(e.to_string()))?
+                            .is_dir()
+                        {
+                            queue.push(child.path());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn discard_all_dirty_changes(service: &mut GitService) -> Result<(), GitError> {
     let repo_dir = command_dir(&service.repo)?;
-    let args: &[&str] = if let Some(head) = head_object(service)? {
-        let tree = head
-            .peel_to_tree()
-            .map_err(|e| wrap_git2_error("read discard target", e))?;
-        protect_ignored_files(&repo_dir, &tree, true)?;
-        &["reset", "--hard", "HEAD"]
+    let args: &[&str] = if head_object(service)?.is_some() {
+        protect_checkout_obstructions(service)?;
+        &["reset", "--hard", "--no-recurse-submodules", "HEAD"]
     } else {
         &["read-tree", "--empty"]
     };
@@ -838,6 +898,57 @@ mod tests {
     }
 
     #[test]
+    fn stash_and_discard_preserve_a_nested_repository_replacing_a_tracked_file() {
+        let (temp, repo) = init_test_repo("nested_replacement");
+        let branch = repo.head().unwrap().shorthand().unwrap().to_owned();
+        crate::services::test_support::create_branch(&repo, "same");
+        write_file(&temp.path, "another", "different tree");
+        commit_all(&repo, "another tree");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        service.checkout_branch("same").unwrap();
+        let other = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("same-again", &other, false).unwrap();
+        let nested = temp.path.join("tracked.txt");
+        std::fs::remove_file(&nested).unwrap();
+        let inner = git2::Repository::init(&nested).unwrap();
+        write_file(&nested, "only-here", "nested history");
+        let id = commit_all(&inner, "nested work");
+        write_file(&nested, "draft", "unsaved");
+        assert!(service.create_stash(None).is_err());
+        assert!(discard_all_dirty_changes(&mut service).is_err());
+        assert!(service.checkout_branch(&branch).is_err());
+        assert_eq!(repo.head().unwrap().shorthand(), Some("same"));
+        service.checkout_branch("same-again").unwrap();
+        assert_eq!(repo.head().unwrap().shorthand(), Some("same-again"));
+        assert_eq!(
+            git2::Repository::open(&nested)
+                .unwrap()
+                .head()
+                .unwrap()
+                .target(),
+            Some(id)
+        );
+        assert_eq!(std::fs::read(nested.join("draft")).unwrap(), b"unsaved");
+        assert!(repo.find_reference("refs/stash").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_diff_highlights_the_changed_target_name() {
+        let (temp, repo) = init_test_repo("symlink_target_diff");
+        let link = temp.path.join("link");
+        std::os::unix::fs::symlink("old-target", &link).unwrap();
+        commit_all(&repo, "add link");
+        write_file(&temp.path, "new-target", "unrelated file contents");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("new-target", &link).unwrap();
+        let service = GitService::open(temp.path_str()).unwrap();
+        let diff = service.load_working_tree_diff("link", false).unwrap();
+        assert_eq!(diff.old_file_content.as_deref(), Some("old-target"));
+        assert_eq!(diff.new_file_content.as_deref(), Some("new-target"));
+    }
+
+    #[test]
     fn ignored_replacement_survives_single_discard() {
         let (temp, _) = init_test_repo("ignored_single_discard");
         let mut service = GitService::open(temp.path_str()).unwrap();
@@ -961,6 +1072,13 @@ mod tests {
         std::fs::write(&replacement, &original).unwrap();
         std::fs::rename(replacement, &path).unwrap();
         assert!(load_dirty_snapshot(&service).is_none());
+        let split = spawn_git_command(
+            temp.path_str(),
+            &["update-index", "--split-index"],
+            "enable split index",
+        )
+        .unwrap();
+        assert!(split.status.success());
         std::fs::write(&path, utf16("updated\n")).unwrap();
         let diff = service
             .load_working_tree_diff("draft.utf16", false)

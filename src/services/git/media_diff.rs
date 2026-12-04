@@ -217,7 +217,7 @@ fn source_from_workdir(repo: &Repository, file_path: &str, limit: u64) -> MediaS
     else {
         return MediaSource::Missing;
     };
-    let Ok(meta) = std::fs::metadata(&path) else {
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
         return MediaSource::Missing;
     };
     if !meta.is_file() {

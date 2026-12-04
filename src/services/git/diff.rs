@@ -186,7 +186,17 @@ pub(super) fn diff_stats(
     if is_current_stash_commit(repo, commit.id()) {
         if let Some(untracked_tree) = commit.parent(2).ok().and_then(|p| p.tree().ok()) {
             if let Ok(untracked_diff) = repo.diff_tree_to_tree(None, Some(&untracked_tree), None) {
-                stats.add_diff(&untracked_diff);
+                let present: std::collections::HashSet<_> =
+                    stats.files.iter().map(|f| f.path.clone()).collect();
+                for delta in untracked_diff.deltas() {
+                    if delta
+                        .new_file()
+                        .path()
+                        .is_some_and(|path| !present.contains(&super::paths::display(path)))
+                    {
+                        stats.add_delta(delta);
+                    }
+                }
             }
         }
     }
@@ -275,6 +285,29 @@ mod tests {
             .iter()
             .find(|file| file.path == path)
             .map(|file| file.kind.clone())
+    }
+
+    #[test]
+    fn stash_replacement_is_listed_once_with_its_net_change() {
+        let (temp, repo) = init_test_repo("stash_replacement_diff");
+        configure_test_signature(&repo);
+        let mut index = repo.index().unwrap();
+        index.remove_path(Path::new("tracked.txt")).unwrap();
+        index.write().unwrap();
+        write_file(&temp.path, "tracked.txt", "replacement");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        service.create_stash(None).unwrap();
+        let id = repo.refname_to_id("refs/stash").unwrap().to_string();
+        let diff = load_commit_diff(temp.path_str(), 0, &id).unwrap();
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(
+            kind_for(&diff.files, "tracked.txt"),
+            Some(ChangeKind::Modified)
+        );
+        assert_eq!(
+            (diff.modified_count, diff.added_count, diff.deleted_count),
+            (1, 0, 0)
+        );
     }
 
     #[test]

@@ -12,6 +12,8 @@ pub(super) fn list_worktrees(service: &GitService) -> Result<Vec<WorktreeInfo>, 
     let mut results = Vec::new();
 
     let primary_path = primary_repository_path(&service.repo)?;
+    let primary = git2::Repository::open(&primary_path)
+        .map_err(|e| wrap_git2_error("open primary repository", e))?;
     let (primary_head, primary_branch) = head_info_for_workdir(&primary_path)?;
     results.push(WorktreeInfo {
         path: primary_path,
@@ -37,21 +39,32 @@ pub(super) fn list_worktrees(service: &GitService) -> Result<Vec<WorktreeInfo>, 
             worktree.is_locked(),
             Ok(git2::WorktreeLockStatus::Locked(_))
         );
-        let mut is_prunable = worktree.validate().is_err();
         let path = worktree.path().to_path_buf();
-        let (head_hash, branch_name) = if is_prunable {
-            (String::new(), String::new())
-        } else {
-            // An unopenable-but-valid worktree must not fail the whole
-            // listing; degrade it to a prunable entry instead.
-            match head_info_for_workdir(&path) {
-                Ok(info) => info,
-                Err(_) => {
-                    is_prunable = true;
-                    (String::new(), String::new())
-                }
-            }
-        };
+        let is_prunable = worktree.is_prunable(None).unwrap_or(false);
+        // A linked worktree's administrative HEAD remains authoritative even
+        // when its drive is disconnected or its former path is reused.
+        let admin = primary.path().join("worktrees").join(name);
+        let head = std::fs::read_to_string(admin.join("HEAD"))
+            .map_err(|e| GitError::Other(format!("read HEAD for worktree '{name}': {e}")))?;
+        let (head_hash, branch_name) =
+            if let Some(reference) = head.trim_end().strip_prefix("ref: ") {
+                let hash = primary
+                    .refname_to_id(reference)
+                    .map(|id| id.to_string())
+                    .unwrap_or_default();
+                (
+                    hash,
+                    reference
+                        .strip_prefix("refs/heads/")
+                        .unwrap_or(reference)
+                        .to_owned(),
+                )
+            } else {
+                (
+                    head.trim_end().to_owned(),
+                    reserved_branch(&admin).unwrap_or_else(|| "HEAD".into()),
+                )
+            };
         let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
         results.push(WorktreeInfo {
             path: canonical,
@@ -78,15 +91,10 @@ fn head_info_for_workdir(path: &Path) -> Result<(String, String), GitError> {
         .and_then(|h| h.target())
         .map(|oid| oid.to_string())
         .unwrap_or_default();
-    let branch_name = if super::rebase::in_progress(repo.state()) {
-        ["rebase-merge/head-name", "rebase-apply/head-name"]
-            .into_iter()
-            .find_map(|name| std::fs::read_to_string(repo.path().join(name)).ok())
-            .and_then(|name| {
-                name.trim_end()
-                    .strip_prefix("refs/heads/")
-                    .map(str::to_owned)
-            })
+    let branch_name = if super::rebase::in_progress(repo.state())
+        || repo.state() == git2::RepositoryState::Bisect
+    {
+        reserved_branch(repo.path())
     } else {
         None
     };
@@ -94,6 +102,26 @@ fn head_info_for_workdir(path: &Path) -> Result<(String, String), GitError> {
         .or_else(|| head.as_ref().and_then(|h| h.shorthand().map(str::to_owned)))
         .unwrap_or_default();
     Ok((head_hash, branch_name))
+}
+
+fn reserved_branch(admin: &Path) -> Option<String> {
+    ["rebase-merge/head-name", "rebase-apply/head-name"]
+        .into_iter()
+        .find_map(|name| std::fs::read_to_string(admin.join(name)).ok())
+        .and_then(|name| {
+            name.trim_end()
+                .strip_prefix("refs/heads/")
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            std::fs::read_to_string(admin.join("BISECT_START"))
+                .ok()
+                .map(|name| name.trim_end().to_owned())
+                .filter(|name| {
+                    git2::Branch::name_is_valid(name).unwrap_or(false)
+                        && git2::Oid::from_str(name).is_err()
+                })
+        })
 }
 
 /// Create a new worktree at `path`.
@@ -795,7 +823,7 @@ mod tests {
     fn adding_worktree_preserves_offline_locked_peer() {
         let (temp, repo) = init_test_repo("audit_locked_offline");
         let main = repo.head().unwrap().shorthand().unwrap().to_owned();
-        let service = GitService::open(temp.path_str()).unwrap();
+        let mut service = GitService::open(temp.path_str()).unwrap();
         let loc = tempfile::tempdir().unwrap();
         let first = loc.path().join("mount").join("topic");
         let second = loc.path().join("elsewhere").join("topic");
@@ -804,6 +832,19 @@ mod tests {
         let old = repo.find_worktree("topic").unwrap();
         old.lock(Some("removable device")).unwrap();
         std::fs::rename(first.parent().unwrap(), &offline).unwrap();
+        let peer = list_worktrees(&service)
+            .unwrap()
+            .into_iter()
+            .find(|tree| !tree.is_primary)
+            .unwrap();
+        assert_eq!(peer.branch_name, "first");
+        assert_eq!(
+            peer.head_hash,
+            repo.head().unwrap().target().unwrap().to_string()
+        );
+        assert!(peer.is_locked && !peer.is_prunable);
+        assert!(service.checkout_branch("first").is_err());
+        assert_eq!(repo.head().unwrap().shorthand(), Some(main.as_str()));
         let status = service.add_worktree(&second, Some("second"), &main);
         assert!(status.is_err());
         std::fs::rename(&offline, first.parent().unwrap()).unwrap();

@@ -114,22 +114,38 @@ pub(super) fn index_entry(repo: &Repository, path: &str) -> Option<(Oid, u32)> {
                 .map(|e| (e.id, e.mode));
         }
     }
-    let output = git_files(repo, &["ls-files", "--stage", "-z"], &[path]).ok()?;
-    for row in output.stdout.split(|b| *b == 0) {
-        let Some(tab) = row.iter().position(|b| *b == b'\t') else {
-            continue;
-        };
+    index_stages(repo, path).ok()?[0]
+}
+
+pub(super) fn index_stages(
+    repo: &Repository,
+    path: &str,
+) -> Result<[Option<(Oid, u32)>; 4], GitError> {
+    let output = git_files(repo, &["ls-files", "--stage", "-z"], &[path])?;
+    if !output.status.success() {
+        return Err(GitError::Other(process_output_detail(&output)));
+    }
+    let mut stages = [None; 4];
+    for row in output.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let invalid = || GitError::Other("invalid Git index entry".into());
+        let tab = row.iter().position(|b| *b == b'\t').ok_or_else(invalid)?;
         if &row[tab + 1..] != super::paths::bytes(path).as_ref() {
             continue;
         }
-        let mut header = std::str::from_utf8(&row[..tab]).ok()?.split(' ');
-        let mode = u32::from_str_radix(header.next()?, 8).ok()?;
-        let oid = Oid::from_str(header.next()?).ok()?;
-        if header.next() == Some("0") {
-            return Some((oid, mode));
-        }
+        let mut fields = std::str::from_utf8(&row[..tab])
+            .map_err(|_| invalid())?
+            .split(' ');
+        let mode =
+            u32::from_str_radix(fields.next().ok_or_else(invalid)?, 8).map_err(|_| invalid())?;
+        let id = Oid::from_str(fields.next().ok_or_else(invalid)?).map_err(|_| invalid())?;
+        let stage: usize = fields
+            .next()
+            .ok_or_else(invalid)?
+            .parse()
+            .map_err(|_| invalid())?;
+        *stages.get_mut(stage).ok_or_else(invalid)? = Some((id, mode));
     }
-    None
+    Ok(stages)
 }
 
 /// Whether the repository index currently records merge conflicts. Errors

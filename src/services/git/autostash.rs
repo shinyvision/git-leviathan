@@ -48,6 +48,9 @@ pub(super) fn stash_command(
     service: &GitService,
     command: &[&str],
 ) -> Result<std::process::Output, GitError> {
+    if command.starts_with(&["stash", "push"]) {
+        super::working_tree::protect_checkout_obstructions(service)?;
+    }
     let mut args = Vec::new();
     if service.repo.signature().is_err() {
         args.extend([

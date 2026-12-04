@@ -1,9 +1,8 @@
 use std::path::Path;
 
-use git2::IndexConflict;
 use sha2::{Digest, Sha256};
 
-use super::{helpers::wrap_git2_error, working_tree, GitService};
+use super::{working_tree, GitService};
 use crate::services::git_error::GitError;
 
 #[derive(Debug, Clone)]
@@ -66,28 +65,31 @@ pub(super) fn load_conflict_resolution(
     if content.contains('\0') {
         return Err(GitError::Other(format!("'{file_path}' contains binary data. Resolve it in the worktree, then mark it resolved.")));
     }
-    let attr = service
-        .repo
-        .get_attr(
-            &super::paths::native(file_path),
-            "conflict-marker-size",
-            Default::default(),
-        )
-        .map_err(|e| wrap_git2_error("read conflict marker size", e))?;
-    let marker_size = match git2::AttrValue::from_string(attr) {
-        git2::AttrValue::String(value) => {
-            value.parse::<usize>().ok().filter(|&n| n > 0).unwrap_or(7)
-        }
-        _ => 7,
-    };
+    let attrs = super::helpers::git_files(
+        &service.repo,
+        &["check-attr", "-z", "conflict-marker-size"],
+        &[file_path],
+    )?;
+    if !attrs.status.success() {
+        return Err(GitError::Other(super::helpers::process_output_detail(
+            &attrs,
+        )));
+    }
+    let marker_size = attrs
+        .stdout
+        .split(|b| *b == 0)
+        .nth(2)
+        .and_then(|v| std::str::from_utf8(v).ok()?.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(7);
     let mut result = parse_conflict_content(file_path, &content, marker_size)?;
     if let Some(ConflictBlock::Conflict(last)) = result.blocks.last_mut() {
         // Git inserts a newline before the marker even when the original
         // blob had none. At EOF only the index can distinguish those cases.
         if let Some(conflict) = index_conflict_for_path(service, file_path)? {
-            let unterminated = |entry: Option<git2::IndexEntry>| {
+            let unterminated = |entry: Option<git2::Oid>| {
                 entry
-                    .and_then(|e| service.repo.find_blob(e.id).ok())
+                    .and_then(|e| service.repo.find_blob(e).ok())
                     .is_some_and(|blob| {
                         !blob.content().is_empty() && !blob.content().ends_with(b"\n")
                     })
@@ -175,34 +177,25 @@ pub(super) fn save_conflict_resolution(
     working_tree::mark_conflict_resolved(service, file_path)
 }
 
+struct IndexConflict {
+    ancestor: Option<git2::Oid>,
+    our: Option<git2::Oid>,
+    their: Option<git2::Oid>,
+}
+
 fn index_conflict_for_path(
     service: &GitService,
     file_path: &str,
 ) -> Result<Option<IndexConflict>, GitError> {
-    let mut index = service
-        .repo
-        .index()
-        .map_err(|e| wrap_git2_error("open repository index", e))?;
-    index
-        .read(true)
-        .map_err(|e| wrap_git2_error("read repository index", e))?;
-    let conflicts = index
-        .conflicts()
-        .map_err(|e| wrap_git2_error("read index conflicts", e))?;
-    for conflict in conflicts {
-        let conflict = conflict.map_err(|e| wrap_git2_error("read index conflict", e))?;
-        if conflict_path_matches(&conflict, file_path) {
-            return Ok(Some(conflict));
-        }
-    }
-    Ok(None)
-}
-
-fn conflict_path_matches(conflict: &IndexConflict, file_path: &str) -> bool {
-    [&conflict.our, &conflict.their, &conflict.ancestor]
-        .into_iter()
-        .flatten()
-        .any(|entry| entry.path.as_slice() == super::paths::bytes(file_path).as_ref())
+    let [_, ancestor, our, their] =
+        super::helpers::index_stages(&service.repo, file_path)?.map(|e| e.map(|(id, _)| id));
+    Ok(
+        (ancestor.is_some() || our.is_some() || their.is_some()).then_some(IndexConflict {
+            ancestor,
+            our,
+            their,
+        }),
+    )
 }
 
 fn is_modify_delete_conflict(conflict: &IndexConflict) -> bool {

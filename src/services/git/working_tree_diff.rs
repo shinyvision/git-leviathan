@@ -142,19 +142,37 @@ pub(super) fn load_working_tree_diff(
     let repo = &service.repo;
     let old_path = super::working_tree::dirty_diff_old_path(repo, file_path, is_staged)?;
     let path = super::paths::native(file_path);
-    let filtered = !is_staged
-        && ["working-tree-encoding", "filter", "eol", "ident", "text"]
-            .iter()
-            .any(|name| {
-                repo.get_attr_bytes(&path, name, git2::AttrCheckFlags::FILE_THEN_INDEX)
-                    .is_ok_and(|value| {
-                        matches!(
-                            git2::AttrValue::from_bytes(value),
-                            git2::AttrValue::String(_) | git2::AttrValue::True
-                        )
-                    })
-            });
-    let diff = if filtered || super::helpers::requires_native_diff(repo) {
+    let native_index = super::helpers::requires_native_diff(repo);
+    let attrs = ["working-tree-encoding", "filter", "eol", "ident", "text"];
+    let filtered = if is_staged {
+        false
+    } else if native_index {
+        let mut args = vec!["check-attr", "-z"];
+        args.extend(attrs);
+        let output = super::helpers::git_files(repo, &args, &[file_path])?;
+        if !output.status.success() {
+            return Err(GitError::Other(super::helpers::process_output_detail(
+                &output,
+            )));
+        }
+        output
+            .stdout
+            .split(|b| *b == 0)
+            .skip(2)
+            .step_by(3)
+            .any(|value| !matches!(value, b"unspecified" | b"unset"))
+    } else {
+        attrs.iter().any(|name| {
+            repo.get_attr_bytes(&path, name, git2::AttrCheckFlags::FILE_THEN_INDEX)
+                .is_ok_and(|value| {
+                    matches!(
+                        git2::AttrValue::from_bytes(value),
+                        git2::AttrValue::String(_) | git2::AttrValue::True
+                    )
+                })
+        })
+    };
+    let diff = if filtered || native_index {
         native_file_diff(repo, &old_path, file_path, is_staged)?
     } else {
         let mut opts = git2::DiffOptions::new();
@@ -672,9 +690,17 @@ fn content_from_workdir(repo: &git2::Repository, file_path: &str) -> FileContent
     else {
         return FileContent::missing();
     };
-    let Ok(meta) = std::fs::metadata(&path) else {
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
         return FileContent::missing();
     };
+    if meta.is_symlink() {
+        return std::fs::read_link(path)
+            .map(|target| content_from_bytes(target.as_os_str().as_encoded_bytes()))
+            .unwrap_or_else(|_| FileContent::missing());
+    }
+    if !meta.is_file() {
+        return FileContent::missing();
+    }
     if meta.len() as usize > MAX_HIGHLIGHT_FILE_BYTES {
         return FileContent::skipped(DiffContentSkipReason::TooManyBytes {
             bytes: meta.len() as usize,

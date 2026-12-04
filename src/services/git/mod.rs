@@ -1513,11 +1513,28 @@ mod tests {
         let (temp_repo, mut service) =
             service_with_modify_delete_conflict("modify_delete_keep_base");
 
+        let split = process::spawn_git_command(
+            temp_repo.path_str(),
+            &["update-index", "--split-index"],
+            "enable split index",
+        )
+        .unwrap();
+        assert!(split.status.success());
+        assert!(service
+            .load_modify_delete_conflict("tracked.txt")
+            .unwrap()
+            .is_some());
         service
             .resolve_modify_delete_conflict("tracked.txt", ModifyDeleteConflictChoice::KeepBase)
             .expect("keep base should resolve conflict");
 
-        assert_no_index_conflicts(&service);
+        let unmerged = process::spawn_git_command(
+            temp_repo.path_str(),
+            &["ls-files", "-u"],
+            "check resolved index",
+        )
+        .unwrap();
+        assert!(unmerged.status.success() && unmerged.stdout.is_empty());
         assert_eq!(
             fs::read_to_string(temp_repo.path.join("tracked.txt")).expect("file should exist"),
             "base\n"
