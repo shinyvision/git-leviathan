@@ -475,9 +475,7 @@ impl WorkingTreeOps for GitRepositoryGateway {
 
     fn discard_files(&self, paths: &[String]) -> Result<RepoSnapshot, GitError> {
         self.with_service(|service| {
-            for path in paths {
-                service.discard_file(path)?;
-            }
+            service.discard_files(paths)?;
             Ok(service.load_repo(COMMIT_LOAD_LIMIT))
         })
     }

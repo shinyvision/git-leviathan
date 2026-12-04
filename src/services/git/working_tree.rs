@@ -478,14 +478,23 @@ pub(super) fn restore_index_file(
 }
 
 pub(super) fn discard_file(service: &mut GitService, path: &str) -> Result<(), GitError> {
-    if path.is_empty() {
+    discard_files(service, &[path.to_owned()])
+}
+
+pub(super) fn discard_files(service: &GitService, selected: &[String]) -> Result<(), GitError> {
+    if selected.is_empty() {
+        return Ok(());
+    }
+    if selected.iter().any(String::is_empty) {
         return Err(GitError::Other("file path cannot be empty".to_string()));
     }
-
-    let paths = expand_rename_sources(&service.repo, vec![path.to_string()], StatusShow::Workdir)?;
+    let mut paths = selected.to_vec();
+    paths.sort_unstable();
+    paths.dedup();
+    let paths = expand_rename_sources(&service.repo, paths, StatusShow::Workdir)?;
     let paths = expand_rename_sources(&service.repo, paths, StatusShow::Index)?;
     if let Some(workdir) = service.repo.workdir() {
-        for source in paths.iter().filter(|source| source.as_str() != path) {
+        for source in paths.iter().filter(|source| !selected.contains(source)) {
             match workdir.join(super::paths::native(source)).symlink_metadata() {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Ok(_) => return Err(GitError::Other(format!(
@@ -1065,12 +1074,9 @@ mod tests {
         service.stage_file("tracked.txt").unwrap();
         write_file(&temp.path, "tracked.txt", "working draft");
         write_file(&temp.path, "a-note", "untracked draft");
-        for all in [false, true] {
-            let result = if all {
-                service.discard_all_dirty_changes()
-            } else {
-                service.discard_file("tracked.txt")
-            };
+        let gateway = crate::services::GitRepositoryGateway::from_path(temp.path_str());
+        let selected = ["a-note".to_owned(), "tracked.txt".to_owned()];
+        let assert_drafts_retained = |result: Result<(), GitError>| {
             assert!(result.unwrap_err().to_string().contains("smudge"));
             assert_eq!(
                 std::fs::read(temp.path.join("tracked.txt")).unwrap(),
@@ -1085,7 +1091,10 @@ mod tests {
                     .unwrap();
             assert!(index.status.success());
             assert_eq!(index.stdout, b"staged draft");
-        }
+        };
+        assert_drafts_retained(service.discard_file("tracked.txt"));
+        assert_drafts_retained(service.discard_all_dirty_changes());
+        assert_drafts_retained(gateway.discard_files(&selected).map(|_| ()));
         config.set_str("filter.demo.smudge", "cat").unwrap();
         service.discard_all_dirty_changes().unwrap();
         assert_eq!(

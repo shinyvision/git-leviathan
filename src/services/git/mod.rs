@@ -406,6 +406,10 @@ impl GitService {
         working_tree::discard_file(self, path)
     }
 
+    pub fn discard_files(&mut self, paths: &[String]) -> Result<(), GitError> {
+        working_tree::discard_files(self, paths)
+    }
+
     pub fn discard_all_dirty_changes(&mut self) -> Result<(), GitError> {
         working_tree::discard_all_dirty_changes(self)
     }
