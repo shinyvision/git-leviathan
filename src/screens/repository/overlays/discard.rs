@@ -27,10 +27,11 @@ pub(crate) enum Target {
 #[derive(Debug, Clone)]
 pub(crate) struct State {
     pub target: Target,
+    pub source: crate::services::DiscardSource,
 }
 
 pub(crate) fn dialog(state: State) -> Dialog {
-    let (text, confirm_text, data) = match state.target {
+    let (text, confirm_text, mut data) = match state.target {
         Target::All => (
             "Are you sure you want to discard all changes?".to_string(),
             "Discard All Changes".to_string(),
@@ -89,6 +90,11 @@ pub(crate) fn dialog(state: State) -> Dialog {
         }
     };
 
+    data.push(DialogData {
+        id: "reviewed_checkout".into(),
+        value: serde_json::to_string(&state.source).expect("discard source contains strings"),
+    });
+
     Dialog {
         id: DialogId(DIALOG_ID.into()),
         owner: DialogOwner::native(OWNER_ID),
@@ -122,11 +128,11 @@ pub(crate) fn is_dialog(dialog: &Dialog) -> bool {
     dialog.id.0 == DIALOG_ID && dialog.owner.is_native(OWNER_ID)
 }
 
-pub(crate) fn target(dialog: &Dialog) -> Option<Target> {
+pub(crate) fn state(dialog: &Dialog) -> Option<State> {
     if !is_dialog(dialog) {
         return None;
     }
-    match dialog.data_value(DATA_TARGET_KIND)? {
+    let target = match dialog.data_value(DATA_TARGET_KIND)? {
         TARGET_ALL => Some(Target::All),
         TARGET_FILE => Some(Target::File(dialog.data_value(DATA_PATH)?.to_string())),
         TARGET_FILES => {
@@ -140,7 +146,11 @@ pub(crate) fn target(dialog: &Dialog) -> Option<Target> {
             Some(Target::Files { paths, count })
         }
         _ => None,
-    }
+    }?;
+    Some(State {
+        target,
+        source: serde_json::from_str(dialog.data_value("reviewed_checkout")?).ok()?,
+    })
 }
 
 fn plural_files(count: usize) -> String {

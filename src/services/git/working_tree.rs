@@ -432,6 +432,15 @@ pub(super) fn update_index_paths(
     args: &[&str],
     paths: &[String],
 ) -> Result<(), GitError> {
+    update_index_paths_at(service, args, paths, None)
+}
+
+fn update_index_paths_at(
+    service: &GitService,
+    args: &[&str],
+    paths: &[String],
+    index: Option<&Path>,
+) -> Result<(), GitError> {
     if paths.is_empty() {
         return Ok(());
     }
@@ -441,6 +450,9 @@ pub(super) fn update_index_paths(
         .arg("--literal-pathspecs")
         .args(args)
         .args(["--pathspec-from-file=-", "--pathspec-file-nul"]);
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
     run_index_paths(command, paths)
 }
 
@@ -510,11 +522,80 @@ pub(super) fn restore_index_file(
     }
 }
 
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct DiscardSource {
+    pub worktree: String,
+    pub branch: String,
+    pub head: Option<String>,
+    pub shown_paths: std::collections::BTreeSet<String>,
+}
+
+impl DiscardSource {
+    fn verify_checkout(&self, service: &GitService) -> Result<(), GitError> {
+        let dir = service.repo.workdir().and_then(|p| p.canonicalize().ok());
+        if dir.as_deref() != Some(Path::new(&self.worktree))
+            || service.current_branch_name().as_deref().unwrap_or("HEAD") != self.branch
+            || service.head_hash() != self.head
+        {
+            return Err(GitError::StaleDiscard);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn discard_reviewed(
+    service: &GitService,
+    selected: Option<&[String]>,
+    source: &DiscardSource,
+) -> Result<(), GitError> {
+    let index = super::index_lock::LockedIndex::begin(&service.repo)?;
+    source.verify_checkout(service)?;
+    let rows = native_status(&service.repo, true)?;
+    let paths: std::collections::BTreeSet<_> = rows
+        .iter()
+        .filter(|r| r.conflicted() || r.kind(true).is_some() || r.kind(false).is_some())
+        .map(|r| r.path.clone())
+        .collect();
+    let stale = match selected {
+        Some(names) => names
+            .iter()
+            .any(|name| !source.shown_paths.contains(name) || !paths.contains(name)),
+        None => paths != source.shown_paths,
+    };
+    if stale {
+        return Err(GitError::StaleDiscard);
+    }
+    match selected {
+        Some(names) => discard_selected(service, names, Some((index, source))),
+        None => discard_changes(service, rows, true, Some((index, source))),
+    }
+}
+
+type ReviewedDiscard<'a> = Option<(super::index_lock::LockedIndex, &'a DiscardSource)>;
+
+fn publish_discard(service: &GitService, reviewed: ReviewedDiscard<'_>) -> Result<(), GitError> {
+    if let Some((index, source)) = reviewed {
+        source.verify_checkout(service)?;
+        index.publish()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn discard_file(service: &mut GitService, path: &str) -> Result<(), GitError> {
     discard_files(service, &[path.to_owned()])
 }
 
+#[cfg(test)]
 pub(super) fn discard_files(service: &GitService, selected: &[String]) -> Result<(), GitError> {
+    discard_selected(service, selected, None)
+}
+
+fn discard_selected(
+    service: &GitService,
+    selected: &[String],
+    reviewed: ReviewedDiscard<'_>,
+) -> Result<(), GitError> {
     if selected.is_empty() {
         return Ok(());
     }
@@ -608,7 +689,8 @@ pub(super) fn discard_files(service: &GitService, selected: &[String]) -> Result
         &files,
         |_| false,
         || {
-            update_index_paths(
+            let index = reviewed.as_ref().map(|(lock, _)| lock.path());
+            update_index_paths_at(
                 service,
                 &[
                     "restore",
@@ -618,8 +700,10 @@ pub(super) fn discard_files(service: &GitService, selected: &[String]) -> Result
                     &tree_id,
                 ],
                 &restore,
+                index,
             )?;
-            update_index_paths(service, &["reset", "--quiet", &tree_id], &paths)
+            update_index_paths_at(service, &["reset", "--quiet", &tree_id], &paths, index)?;
+            publish_discard(service, reviewed)
         },
     )
 }
@@ -836,24 +920,31 @@ pub(super) fn protect_checkout_obstructions(service: &GitService) -> Result<(), 
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn discard_all_dirty_changes(service: &mut GitService) -> Result<(), GitError> {
-    discard_changes(service, true)
+    discard_changes(service, native_status(&service.repo, false)?, true, None)
 }
 
 pub(super) fn discard_tracked_changes(service: &GitService) -> Result<(), GitError> {
-    discard_changes(service, false)
+    discard_changes(service, native_status(&service.repo, false)?, false, None)
 }
 
-fn discard_changes(service: &GitService, include_untracked: bool) -> Result<(), GitError> {
+fn discard_changes(
+    service: &GitService,
+    records: Vec<StatusRecord>,
+    include_untracked: bool,
+    reviewed: ReviewedDiscard<'_>,
+) -> Result<(), GitError> {
     let repo_dir = command_dir(&service.repo)?;
     protect_checkout_obstructions(service)?;
     let workdir = Path::new(&repo_dir);
     let view = super::effective_trees::EffectiveTrees::new(&service.repo)?;
     let tree = view.head()?;
-    let mut paths: Vec<_> = native_status(&service.repo, false)?
+    let mut paths: Vec<_> = records
         .into_iter()
         .filter(|row| include_untracked || row.xy != *b"??")
-        .map(|r| super::paths::native(r.path.trim_end_matches('/')))
+        .flat_map(|r| std::iter::once(r.path).chain(r.from.filter(|_| r.xy.contains(&b'R'))))
+        .map(|path| super::paths::native(path.trim_end_matches('/')))
         .collect();
     // Only check out files actually reported by Git. A whole-tree hard
     // reset can erase local edits hidden by assume-unchanged or skip-worktree.
@@ -901,8 +992,9 @@ fn discard_changes(service: &GitService, include_untracked: bool) -> Result<(), 
                 .is_some_and(|e| e.kind() == Some(git2::ObjectType::Blob))
         },
         || {
+            let index = reviewed.as_ref().map(|(lock, _)| lock.path());
             let args: &[&str] = if tree.is_some() {
-                update_index_paths(
+                update_index_paths_at(
                     service,
                     &[
                         "restore",
@@ -911,6 +1003,7 @@ fn discard_changes(service: &GitService, include_untracked: bool) -> Result<(), 
                         "--no-recurse-submodules",
                     ],
                     &restore,
+                    index,
                 )?;
                 &[
                     "reset",
@@ -922,9 +1015,17 @@ fn discard_changes(service: &GitService, include_untracked: bool) -> Result<(), 
             } else {
                 &["read-tree", "--empty"]
             };
-            let output = spawn_git_command(&repo_dir, args, "discard changes")?;
+            if let Some((_, source)) = &reviewed {
+                source.verify_checkout(service)?;
+            }
+            let mut command = std::process::Command::new("git");
+            command.current_dir(&repo_dir).args(args);
+            if let Some(index) = index {
+                command.env("GIT_INDEX_FILE", index);
+            }
+            let output = super::process::capture_program(command, "discard changes", None)?;
             if output.status.success() {
-                Ok(())
+                publish_discard(service, reviewed)
             } else {
                 Err(GitError::Other(process_output_detail(&output)))
             }
@@ -1076,6 +1177,110 @@ fn merge_head_oids(service: &GitService) -> Result<Vec<Oid>, GitError> {
 mod tests {
     use super::*;
     use crate::services::test_support::{commit_all, init_test_repo, write_file};
+
+    #[test]
+    fn discard_confirmation_binds_to_reviewed_worktree_branch_tip_and_paths() {
+        let (temp, repo) = init_test_repo("reviewed_discard");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let initial = service.current_branch_name().unwrap();
+        let selected = vec!["tracked.txt".to_owned()];
+        write_file(&temp.path, "tracked.txt", "initial draft");
+        let mut source = DiscardSource {
+            worktree: temp
+                .path
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            branch: initial,
+            head: service.head_hash(),
+            shown_paths: selected.iter().cloned().collect(),
+        };
+        let switched = spawn_git_command(
+            temp.path_str(),
+            &["switch", "-c", "release"],
+            "switch fixture",
+        )
+        .unwrap();
+        assert!(switched.status.success());
+        write_file(&temp.path, "tracked.txt", "staged release draft");
+        service.stage_file("tracked.txt").unwrap();
+        write_file(&temp.path, "tracked.txt", "unstaged release draft");
+        write_file(&temp.path, "new", "only copy");
+        for paths in [None, Some(selected.as_slice())] {
+            assert_eq!(
+                service.discard_reviewed(paths, &source),
+                Err(GitError::StaleDiscard)
+            );
+        }
+        assert_eq!(
+            std::fs::read(temp.path.join("tracked.txt")).unwrap(),
+            b"unstaged release draft"
+        );
+        assert_eq!(std::fs::read(temp.path.join("new")).unwrap(), b"only copy");
+        let staged =
+            spawn_git_command(temp.path_str(), &["show", ":tracked.txt"], "verify index").unwrap();
+        assert_eq!(staged.stdout, b"staged release draft");
+        source.branch = "release".into();
+        assert_eq!(
+            service.discard_reviewed(None, &source),
+            Err(GitError::StaleDiscard)
+        );
+        service.discard_reviewed(Some(&selected), &source).unwrap();
+        assert!(temp.path.join("new").is_file());
+        let next = spawn_git_command(
+            temp.path_str(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "new tip",
+            ],
+            "advance branch",
+        )
+        .unwrap();
+        assert!(next.status.success());
+        source.shown_paths = ["new".to_owned()].into_iter().collect();
+        assert_eq!(
+            service.discard_reviewed(None, &source),
+            Err(GitError::StaleDiscard)
+        );
+        source.head = service.head_hash();
+        let peer = tempfile::tempdir().unwrap();
+        let path = peer.path().join("detached");
+        let mut add = std::process::Command::new("git");
+        assert!(add
+            .current_dir(&temp.path)
+            .args(["worktree", "add", "--detach", "--"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let mut other = GitService::open(path.to_str().unwrap()).unwrap();
+        let original = source.worktree.clone();
+        source.branch = "HEAD".into();
+        write_file(&path, "new", "detached draft");
+        assert_eq!(
+            other.discard_reviewed(None, &source),
+            Err(GitError::StaleDiscard)
+        );
+        source.worktree = path.canonicalize().unwrap().to_string_lossy().into_owned();
+        other.discard_reviewed(None, &source).unwrap();
+        source.worktree = original;
+        source.branch = "release".into();
+        service.discard_reviewed(None, &source).unwrap();
+        assert!(!temp.path.join("new").exists());
+        assert_eq!(repo.statuses(None).unwrap().len(), 0);
+        std::fs::rename(temp.path.join("tracked.txt"), temp.path.join("moved")).unwrap();
+        source.shown_paths = ["moved".to_owned()].into_iter().collect();
+        service.discard_reviewed(None, &source).unwrap();
+        assert!(temp.path.join("tracked.txt").exists());
+        assert!(!temp.path.join("moved").exists());
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1256,7 +1461,24 @@ mod tests {
         };
         assert_drafts_retained(service.discard_file("tracked.txt"));
         assert_drafts_retained(service.discard_all_dirty_changes());
-        assert_drafts_retained(gateway.discard_files(&selected).map(|_| ()));
+        let source = DiscardSource {
+            worktree: service
+                .repo
+                .workdir()
+                .unwrap()
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            branch: service.current_branch_name().unwrap(),
+            head: service.head_hash(),
+            shown_paths: selected.iter().cloned().collect(),
+        };
+        assert_drafts_retained(
+            gateway
+                .discard_reviewed(Some(&selected), &source)
+                .map(|_| ()),
+        );
         config.set_str("filter.demo.smudge", "cat").unwrap();
         service.discard_all_dirty_changes().unwrap();
         assert_eq!(

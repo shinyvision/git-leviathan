@@ -283,7 +283,7 @@ pub(super) fn confirm_discard_dialog(
     let Some(ctx) = ctx else {
         return DialogDispatch::Task(Task::none());
     };
-    let Some(target) = manager.toolbar_dialog.as_ref().and_then(discard::target) else {
+    let Some(target) = manager.toolbar_dialog.as_ref().and_then(discard::state) else {
         return DialogDispatch::Task(Task::none());
     };
     DialogDispatch::Task(spawn_discard_task(target, ctx))
@@ -753,7 +753,7 @@ pub(super) fn confirm_create_tag(
     DialogDispatch::Task(task)
 }
 
-fn spawn_discard_task(target: discard::Target, ctx: DialogCtx<'_>) -> Task<Message> {
+fn spawn_discard_task(state: discard::State, ctx: DialogCtx<'_>) -> Task<Message> {
     let Some(operation_id) = ctx.operations.begin_write_kind(OperationKind::Discard) else {
         return Task::none();
     };
@@ -765,11 +765,12 @@ fn spawn_discard_task(target: discard::Target, ctx: DialogCtx<'_>) -> Task<Messa
     } = ctx;
     Task::perform(
         git_write_work(move || {
-            let snapshot = match target {
-                discard::Target::All => repository.discard_all_dirty_changes(),
-                discard::Target::File(path) => repository.discard_file(&path),
-                discard::Target::Files { paths, .. } => repository.discard_files(&paths),
-            }?;
+            let paths = match state.target {
+                discard::Target::All => None,
+                discard::Target::File(path) => Some(vec![path]),
+                discard::Target::Files { paths, .. } => Some(paths),
+            };
+            let snapshot = repository.discard_reviewed(paths.as_deref(), &state.source)?;
             Ok(presenter.project_loaded(snapshot))
         }),
         move |result| {

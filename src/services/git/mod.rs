@@ -10,6 +10,7 @@ mod fetch;
 mod fetch_specs;
 mod helpers;
 mod hooks;
+mod index_lock;
 mod loader;
 mod media_diff;
 mod merge;
@@ -51,6 +52,7 @@ pub use process::{kill_running_fetch_processes, kill_running_git_processes};
 pub use push::{PushOutcome, PushTarget};
 pub use sequencer::SequencerAction;
 pub use tags::RemoteTags;
+pub use working_tree::DiscardSource;
 
 pub const COMMIT_LOAD_LIMIT: usize = 500;
 
@@ -415,14 +417,25 @@ impl GitService {
         conflict_resolution::resolve_modify_delete_conflict(self, path, choice)
     }
 
+    pub fn discard_reviewed(
+        &mut self,
+        paths: Option<&[String]>,
+        source: &DiscardSource,
+    ) -> Result<(), GitError> {
+        working_tree::discard_reviewed(self, paths, source)
+    }
+
+    #[cfg(test)]
     pub fn discard_file(&mut self, path: &str) -> Result<(), GitError> {
         working_tree::discard_file(self, path)
     }
 
+    #[cfg(test)]
     pub fn discard_files(&mut self, paths: &[String]) -> Result<(), GitError> {
         working_tree::discard_files(self, paths)
     }
 
+    #[cfg(test)]
     pub fn discard_all_dirty_changes(&mut self) -> Result<(), GitError> {
         working_tree::discard_all_dirty_changes(self)
     }

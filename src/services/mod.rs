@@ -23,7 +23,7 @@ pub use git::{
     kill_running_fetch_processes, kill_running_git_processes, load_commit_diff,
     load_media_diff_sources, load_merged_commit_diff, load_merged_commit_file_diff,
     BranchMergeOutcome, CherryPickOutcome, CommitDiffResult, ConflictBlock,
-    ConflictResolutionResult, GitService, MediaDiffRequest, MergedCommitDiffResult,
+    ConflictResolutionResult, DiscardSource, GitService, MediaDiffRequest, MergedCommitDiffResult,
     ModifyDeleteConflict, ModifyDeleteConflictChoice, PushOutcome, RemoteCheckoutOutcome,
     ResetMode, ResetSource, RevertOutcome, StashApplyOutcome, COMMIT_LOAD_LIMIT,
 };

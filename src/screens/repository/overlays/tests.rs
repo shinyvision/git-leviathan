@@ -438,6 +438,7 @@ fn migrated_simple_confirmations_open_as_toolbar_dialogs() {
             is_active: false,
         }),
         discard::dialog(discard::State {
+            source: Default::default(),
             target: discard::Target::File("src/main.rs".into()),
         }),
     ];
@@ -474,6 +475,7 @@ fn migrated_simple_confirmation_escape_routes_to_cancel_button() {
             is_active: false,
         }),
         discard::dialog(discard::State {
+            source: Default::default(),
             target: discard::Target::All,
         }),
     ];
@@ -638,6 +640,7 @@ fn remove_worktree_and_discard_confirm_buttons_route_native_operations() {
 
     let mut m = OverlayManager::new();
     m.open_toolbar_dialog(discard::dialog(discard::State {
+        source: Default::default(),
         target: discard::Target::Files {
             paths: vec!["src/main.rs".into(), "src/lib.rs".into()],
             count: 2,

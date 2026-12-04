@@ -863,19 +863,7 @@ pub(super) fn reset_current_branch_to_commit(
     // Normal Git switches and staging actions acquire the real index lock.
     // Keep that lock across validation and reset, letting native Git write its
     // new index into the lock file before publishing it.
-    let index = std::env::var_os("GIT_INDEX_FILE")
-        .map(|p| std::path::Path::new(&dir).join(p))
-        .unwrap_or_else(|| service.repo.path().join("index"));
-    let mut filename = index
-        .file_name()
-        .ok_or_else(|| GitError::Other("invalid Git index path".into()))?
-        .to_owned();
-    filename.push(".lock");
-    let index_lock = tempfile::Builder::new()
-        .prefix(&filename)
-        .rand_bytes(0)
-        .tempfile_in(index.parent().expect("index has filename"))
-        .map_err(|e| GitError::Other(format!("lock index before reset: {e}")))?;
+    let index_lock = super::index_lock::LockedIndex::begin(&service.repo)?;
     // Git reset writes files before it updates these refs. Check the same
     // locks before a hard reset is allowed to discard working files.
     let mut refs = service
@@ -905,17 +893,6 @@ pub(super) fn reset_current_branch_to_commit(
             .args(args);
         super::process::capture_program(cmd, "reset branch", None)
     };
-    match std::fs::copy(&index, index_lock.path()) {
-        Ok(_) => (),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let hooks = format!("core.hooksPath={}", index_lock.path().display());
-            let init = git(&["-c", &hooks, "read-tree", "--empty"])?;
-            if !init.status.success() {
-                return Err(GitError::Other(process_output_detail(&init)));
-            }
-        }
-        Err(e) => return Err(GitError::Other(format!("prepare index for reset: {e}"))),
-    }
     let option = match mode {
         ResetMode::Soft => "--soft",
         ResetMode::Mixed => "--mixed",
@@ -940,9 +917,7 @@ pub(super) fn reset_current_branch_to_commit(
         reset()?;
     }
     if !matches!(mode, ResetMode::Soft) {
-        index_lock
-            .persist(&index)
-            .map_err(|e| GitError::Other(format!("publish reset index: {e}")))?;
+        index_lock.publish()?;
     }
     Ok(())
 }

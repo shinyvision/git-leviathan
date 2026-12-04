@@ -445,12 +445,7 @@ pub(in crate::screens::repository) fn update(
             if ctx.data.operations.is_writing() {
                 return Task::none();
             }
-            ctx.data.branch_popout.close_context_menu();
-            ctx.overlay_manager
-                .open_toolbar_dialog(discard::dialog(discard::State {
-                    target: discard::Target::All,
-                }));
-            Task::none()
+            open_discard_dialog(ctx, discard::Target::All)
         }
         DetailAction::DiscardSelectedFilesRequested => {
             if ctx.data.operations.is_writing() {
@@ -461,23 +456,13 @@ pub(in crate::screens::repository) fn update(
             if paths.is_empty() || count == 0 {
                 return Task::none();
             }
-            ctx.data.branch_popout.close_context_menu();
-            ctx.overlay_manager
-                .open_toolbar_dialog(discard::dialog(discard::State {
-                    target: discard::Target::Files { paths, count },
-                }));
-            Task::none()
+            open_discard_dialog(ctx, discard::Target::Files { paths, count })
         }
         DetailAction::DiscardFileRequested(path) => {
             if ctx.data.operations.is_writing() {
                 return Task::none();
             }
-            ctx.data.branch_popout.close_context_menu();
-            ctx.overlay_manager
-                .open_toolbar_dialog(discard::dialog(discard::State {
-                    target: discard::Target::File(path),
-                }));
-            Task::none()
+            open_discard_dialog(ctx, discard::Target::File(path))
         }
         DetailAction::CommitConfirmed => {
             let message = dirty_commit_message_text(&panel.dirty_commit_message);
@@ -708,6 +693,33 @@ pub(in crate::screens::repository) fn update(
         }
         DetailAction::None => Task::none(),
     }
+}
+
+fn open_discard_dialog(ctx: &mut ScreenCtx<'_>, target: discard::Target) -> Task<Message> {
+    let snapshot = &ctx.data.snapshot;
+    let Some(row) = snapshot
+        .commits()
+        .first()
+        .filter(|row| row.kind == CommitKind::Dirty)
+    else {
+        return Task::none();
+    };
+    let source = crate::services::DiscardSource {
+        worktree: ctx.fleet.active_path().to_string_lossy().into_owned(),
+        branch: snapshot.current_branch().to_owned(),
+        head: snapshot.head_hash().map(str::to_owned),
+        shown_paths: row
+            .staged_files
+            .iter()
+            .chain(&row.unstaged_files)
+            .chain(&row.conflicted_files)
+            .map(|file| file.path.clone())
+            .collect(),
+    };
+    ctx.data.branch_popout.close_context_menu();
+    ctx.overlay_manager
+        .open_toolbar_dialog(discard::dialog(discard::State { target, source }));
+    Task::none()
 }
 
 fn action_focuses_detail(action: &DetailAction) -> bool {

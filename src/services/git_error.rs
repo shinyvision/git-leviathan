@@ -1,5 +1,6 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitError {
+    StaleDiscard,
     CantDeleteHead(String),
     CantRenameHead(String),
     BranchNotFound(String),
@@ -60,6 +61,7 @@ pub enum GitError {
 impl std::fmt::Display for GitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::StaleDiscard => write!(f, "The checkout or its changes have changed since this confirmation was opened. Review the current changes before discarding them."),
             Self::CantDeleteHead(name) => {
                 write!(
                     f,

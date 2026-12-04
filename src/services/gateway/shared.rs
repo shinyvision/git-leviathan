@@ -466,23 +466,13 @@ impl WorkingTreeOps for GitRepositoryGateway {
         })
     }
 
-    fn discard_file(&self, path: &str) -> Result<RepoSnapshot, GitError> {
+    fn discard_reviewed(
+        &self,
+        paths: Option<&[String]>,
+        source: &crate::services::DiscardSource,
+    ) -> Result<RepoSnapshot, GitError> {
         self.with_service(|service| {
-            service.discard_file(path)?;
-            Ok(service.load_repo(COMMIT_LOAD_LIMIT))
-        })
-    }
-
-    fn discard_files(&self, paths: &[String]) -> Result<RepoSnapshot, GitError> {
-        self.with_service(|service| {
-            service.discard_files(paths)?;
-            Ok(service.load_repo(COMMIT_LOAD_LIMIT))
-        })
-    }
-
-    fn discard_all_dirty_changes(&self) -> Result<RepoSnapshot, GitError> {
-        self.with_service(|service| {
-            service.discard_all_dirty_changes()?;
+            service.discard_reviewed(paths, source)?;
             Ok(service.load_repo(COMMIT_LOAD_LIMIT))
         })
     }

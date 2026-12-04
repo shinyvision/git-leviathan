@@ -27,9 +27,11 @@ pub trait WorkingTreeOps: RepoRead {
         path: &str,
         choice: ModifyDeleteConflictChoice,
     ) -> Result<RepoSnapshot, GitError>;
-    fn discard_file(&self, path: &str) -> Result<RepoSnapshot, GitError>;
-    fn discard_files(&self, paths: &[String]) -> Result<RepoSnapshot, GitError>;
-    fn discard_all_dirty_changes(&self) -> Result<RepoSnapshot, GitError>;
+    fn discard_reviewed(
+        &self,
+        paths: Option<&[String]>,
+        source: &crate::services::DiscardSource,
+    ) -> Result<RepoSnapshot, GitError>;
     fn commit_dirty_changes(
         &self,
         summary: &str,

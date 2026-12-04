@@ -80,6 +80,17 @@ pub(super) fn on_dirty_index_changed(
             let task = super::helpers::handle_repo_loaded(screen, loaded);
             super::helpers::pending_reload_task_after_write(screen, task)
         }
+        Err(GitError::StaleDiscard) => {
+            if screen.overlay_manager.is_discard_dialog_open() {
+                screen.overlay_manager.close();
+            }
+            let reload = screen.reload_task();
+            let toast = Task::done(Message::show_toast(ToastData::error(
+                "Discard cancelled",
+                GitError::StaleDiscard.to_string(),
+            )));
+            super::helpers::pending_reload_task_after_write(screen, Task::batch([reload, toast]))
+        }
         Err(e) => {
             eprintln!("git_leviathan: index update failed: {}", e);
             super::helpers::pending_reload_task_after_write(
