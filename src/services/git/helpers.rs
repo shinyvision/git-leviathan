@@ -133,6 +133,28 @@ pub(super) fn head_tree(repo: &Repository) -> Result<Option<git2::Tree<'_>>, Git
         .map_err(|e| wrap_git2_error("read HEAD tree", e))
 }
 
+pub(super) fn is_ancestor(
+    repo: &Repository,
+    ancestor: Oid,
+    descendant: Oid,
+) -> Result<bool, GitError> {
+    let out = super::process::spawn_git_command(
+        &command_dir(repo)?,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            &ancestor.to_string(),
+            &descendant.to_string(),
+        ],
+        "compare branch histories",
+    )?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(GitError::Other(process_output_detail(&out))),
+    }
+}
+
 pub(super) fn native_history_order(
     repo: &Repository,
     options: &[&str],

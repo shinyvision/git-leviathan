@@ -61,10 +61,7 @@ pub(super) fn checkout_remote_branch(
         return Ok(CheckoutRemoteBranchResult::Success);
     }
 
-    let remote_ahead_of_local = service
-        .repo
-        .graph_descendant_of(remote_oid, local_oid)
-        .map_err(|e| wrap_git2_error("compare branch histories", e))?;
+    let remote_ahead_of_local = super::helpers::is_ancestor(&service.repo, local_oid, remote_oid)?;
 
     if remote_ahead_of_local {
         checkout_remote_tip(
@@ -163,45 +160,21 @@ pub(super) fn delete_branch(
         delete_remote_branch_ref(service, &remote_ref)
     } else {
         ensure_branch_not_in_other_worktree(service, branch_name)?;
-        let mut branch = find_branch_or(&service.repo, branch_name, BranchType::Local)?;
-        // git2's `branch.delete()` is unconditional (unlike `git branch -d`),
-        // so a non-force delete must first confirm the branch is fully merged
-        // — otherwise unmerged commits silently become unreachable.
-        if !force && !local_branch_is_merged(service, &branch)? {
-            return Err(GitError::Other(format!(
-                "branch '{branch_name}' is not fully merged; delete with force to discard its commits",
-            )));
+        find_branch_or(&service.repo, branch_name, BranchType::Local)?;
+        // Native Git checks the effective upstream/HEAD ancestry and handles
+        // reflogs and tracking configuration with the reference deletion.
+        let flag = if force { "-D" } else { "-d" };
+        let output = spawn_git_command(
+            &command_dir(&service.repo)?,
+            &["branch", flag, "--", branch_name],
+            "delete branch",
+        )?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(GitError::Other(process_output_detail(&output)))
         }
-        branch
-            .delete()
-            .map_err(|e| wrap_git2_error(&format!("delete branch '{branch_name}'"), e))
     }
-}
-
-/// A local branch is safe to delete when its tip is already reachable from
-/// its upstream, falling back to HEAD for a branch without one.
-fn local_branch_is_merged(
-    service: &GitService,
-    branch: &git2::Branch<'_>,
-) -> Result<bool, GitError> {
-    let Some(tip) = branch.get().target() else {
-        return Ok(true);
-    };
-    let base = branch
-        .upstream()
-        .ok()
-        .and_then(|u| u.get().target())
-        .or_else(|| service.repo.head().ok().and_then(|h| h.target()));
-    let Some(base) = base else {
-        return Ok(false);
-    };
-    if base == tip {
-        return Ok(true);
-    }
-    service
-        .repo
-        .graph_descendant_of(base, tip)
-        .map_err(|e| wrap_git2_error("check merged branch", e))
 }
 
 pub(super) fn rename_branch(
@@ -303,7 +276,7 @@ pub(super) fn checkout_branch(service: &mut GitService, branch_name: &str) -> Re
         .refname_to_id(&format!("refs/heads/{branch_name}"))
         .map_err(|e| wrap_git2_error("read checkout target", e))?;
     let previous = hooks::head_commit(&service.repo);
-    let stash = if previous.is_zero() || same_checkout_tree(&service.repo, previous, target) {
+    let stash = if previous.is_zero() || same_checkout_tree(&service.repo, previous, target)? {
         None
     } else {
         maybe_stash_workdir(service, "before checkout")?
@@ -749,12 +722,24 @@ fn delete_remote_tracking_branch_ref(
         .map_err(|e| wrap_git2_error(&format!("delete remote branch '{remote_ref}'"), e))
 }
 
-fn same_checkout_tree(repo: &git2::Repository, a: Oid, b: Oid) -> bool {
-    a == b
-        || repo
-            .find_commit(a)
-            .and_then(|a| repo.find_commit(b).map(|b| a.tree_id() == b.tree_id()))
-            .unwrap_or(false)
+fn same_checkout_tree(repo: &git2::Repository, a: Oid, b: Oid) -> Result<bool, GitError> {
+    if a == b {
+        return Ok(true);
+    }
+    // The old id can also be the empty tree when checking out from an unborn branch.
+    let tree = |id| {
+        let out = spawn_git_command(
+            &command_dir(repo)?,
+            &["rev-parse", "--verify", &format!("{id}^{{tree}}")],
+            "resolve checkout tree",
+        )?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(GitError::Other(process_output_detail(&out)))
+        }
+    };
+    Ok(tree(a)? == tree(b)?)
 }
 
 /// Lock the refs before updating the index or writing files. Native Git's
@@ -810,9 +795,20 @@ fn checkout_tip(
     }
     let new = target.to_string();
     let dir = command_dir(repo)?;
-    let update_tree = |from: &str, to: &str| -> Result<(), GitError> {
-        let output =
-            spawn_git_command(&dir, &["read-tree", "-m", "-u", from, to], "check out tree")?;
+    let finish = || {
+        tx.commit()
+            .map_err(|e| wrap_git2_error("finish checkout", e))
+    };
+    if same_checkout_tree(repo, old_id, target)? {
+        return finish();
+    }
+    let update = |dry_run: bool| {
+        let mut args = vec!["read-tree", "--no-recurse-submodules", "-m", "-u"];
+        if dry_run {
+            args.push("-n");
+        }
+        args.extend([old.as_str(), new.as_str()]);
+        let output = spawn_git_command(&dir, &args, "check out tree")?;
         if output.status.success() {
             Ok(())
         } else {
@@ -822,17 +818,8 @@ fn checkout_tip(
             })
         }
     };
-    let move_files = !same_checkout_tree(repo, old_id, target);
-    if move_files {
-        update_tree(&old, &new)?;
-    }
-    if let Err(error) = tx.commit() {
-        if move_files {
-            update_tree(&new, &old)?;
-        }
-        return Err(wrap_git2_error("finish checkout", error));
-    }
-    Ok(())
+    update(true)?;
+    super::checkout_backup::with_backup(repo, &old, &new, || update(false), finish)
 }
 
 fn create_local_tracking_branch(
@@ -867,14 +854,11 @@ fn checkout_remote_tip(
         .map_err(|e| wrap_git2_error("read destination branch", e))?;
     if operation == "fast-forward"
         && expected != remote_oid
-        && !service
-            .repo
-            .graph_descendant_of(remote_oid, expected)
-            .map_err(|e| wrap_git2_error("verify fast-forward", e))?
+        && !super::helpers::is_ancestor(&service.repo, expected, remote_oid)?
     {
         return Err(GitError::Other("branch changed before fast-forward".into()));
     }
-    let stash = if previous.is_zero() || same_checkout_tree(&service.repo, previous, remote_oid) {
+    let stash = if previous.is_zero() || same_checkout_tree(&service.repo, previous, remote_oid)? {
         None
     } else {
         maybe_stash_workdir(service, &context)?
@@ -958,10 +942,7 @@ pub(super) fn fast_forward_branch_to_branch(
         return Ok(());
     }
 
-    let is_ancestor = service
-        .repo
-        .graph_descendant_of(target_oid, source_oid)
-        .map_err(|e| wrap_git2_error("compare branch histories", e))?;
+    let is_ancestor = super::helpers::is_ancestor(&service.repo, source_oid, target_oid)?;
     if !is_ancestor {
         return Err(GitError::FastForwardFailed {
             branch: source_branch.to_string(),

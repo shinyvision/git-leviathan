@@ -33,12 +33,12 @@ pub enum PushOutcome {
 
 pub(super) fn push_current_branch(service: &GitService) -> Result<PushOutcome, GitError> {
     let local_branch = current_branch_shorthand(service)?;
-    let tracking_remote = config_string(service, &format!("branch.{local_branch}.remote"));
+    let tracking_remote = config_string(service, &format!("branch.{local_branch}.remote"))?;
     let remote_name = configured_push_remote(service, &local_branch, tracking_remote.as_deref())?;
     if let Some(outcome) = push_configured_branch(service, &local_branch, &remote_name)? {
         return Ok(outcome);
     }
-    let merge_ref = config_string(service, &format!("branch.{local_branch}.merge"));
+    let merge_ref = config_string(service, &format!("branch.{local_branch}.merge"))?;
     let Some(upstream) = merge_ref
         .as_deref()
         .and_then(|name| name.strip_prefix("refs/heads/"))
@@ -72,21 +72,51 @@ fn push_configured_branch(
     remote: &str,
 ) -> Result<Option<PushOutcome>, GitError> {
     let dir = command_dir(&service.repo)?;
-    let settings = super::process::spawn_git_command(
-        &dir,
-        &[
-            "config",
-            "-z",
-            "--get-all",
-            &format!("remote.{remote}.push"),
-        ],
-        "read push refspecs",
-    )?;
-    if settings.status.code() == Some(1) {
-        return Ok(None);
-    }
-    if !settings.status.success() {
-        return Err(GitError::Other(process_output_detail(&settings)));
+    let explicit = config_string(service, &format!("remote.{remote}.push"))?.is_some();
+    if !explicit {
+        let default = config_string(service, "push.default")?;
+        // Matching would push other branches. Keep the existing single-branch
+        // upstream action for that policy, and the first-push dialog when no
+        // default or automatic upstream is configured.
+        if default
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("matching"))
+            || (default.is_none()
+                && config_string(service, &format!("branch.{branch}.merge"))?.is_none()
+                && native_config(service, &["--type=bool", "--get", "push.autoSetupRemote"])?
+                    .as_deref()
+                    != Some("true"))
+        {
+            return Ok(None);
+        }
+        let policy = format!("push.default={}", default.as_deref().unwrap_or("simple"));
+        let mirror = format!("remote.{remote}.mirror=false");
+        require_current_branch(service, branch)?;
+        let output = run_git_command(
+            &dir,
+            &[
+                "-c",
+                &policy,
+                "-c",
+                &mirror,
+                "push",
+                "--porcelain",
+                "--",
+                remote,
+            ],
+            "push",
+            Some(NETWORK_TIMEOUT),
+            &[("LC_ALL", "C")],
+        )?;
+        if !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("has no upstream branch")
+        {
+            return Ok(Some(PushOutcome::NeedsUpstream {
+                branch_name: branch.into(),
+                remote_name: remote.into(),
+            }));
+        }
+        return push_result(&output, branch, remote, true).map(Some);
     }
     // Git resolves wildcard refspecs, shorthand names, HEAD, matching
     // branches and custom namespaces against the advertised remote refs.
@@ -143,6 +173,7 @@ fn push_configured_branch(
             "the push refspecs for '{remote}' do not include branch '{branch}'"
         )));
     }
+    require_current_branch(service, branch)?;
     let mut args = vec!["push", "--porcelain", "--", remote];
     args.extend(specs.iter().map(String::as_str));
     let output = run_git_command(
@@ -152,27 +183,7 @@ fn push_configured_branch(
         Some(NETWORK_TIMEOUT),
         &[("LC_ALL", "C")],
     )?;
-    if output.status.success() {
-        return Ok(Some(PushOutcome::Pushed));
-    }
-    if specs.len() == 1 {
-        if let Some((_, destination)) = specs
-            .first()
-            .and_then(|spec| spec.split_once(":refs/heads/"))
-        {
-            if rejected_as_behind(&output.stdout) {
-                return Ok(Some(PushOutcome::BehindRemote(PushTarget {
-                    local_branch: branch.into(),
-                    remote_name: remote.into(),
-                    remote_branch: destination.into(),
-                })));
-            }
-        }
-    }
-    Err(GitError::Other(format!(
-        "push failed: {}",
-        process_output_detail(&output)
-    )))
+    push_result(&output, branch, remote, specs.len() == 1).map(Some)
 }
 
 pub(super) fn push_and_set_upstream(
@@ -222,7 +233,7 @@ pub(super) fn current_branch_push_remote(service: &GitService) -> Result<String,
     configured_push_remote(
         service,
         &branch,
-        config_string(service, &format!("branch.{branch}.remote")).as_deref(),
+        config_string(service, &format!("branch.{branch}.remote"))?.as_deref(),
     )
 }
 
@@ -241,7 +252,7 @@ pub(super) fn pull_current_branch(
     let ref_name;
     if let Some(target) = target {
         require_current_branch(service, &target.local_branch)?;
-        if !has_upstream_config(service, target) {
+        if !has_upstream_config(service, target)? {
             args.push("--set-upstream");
         }
         ref_name = format!("refs/heads/{}", target.remote_branch);
@@ -297,18 +308,32 @@ fn default_remote(service: &GitService) -> Result<String, GitError> {
         .unwrap_or_else(|| remotes[0].clone()))
 }
 
-fn config_string(service: &GitService, key: &str) -> Option<String> {
-    service
-        .repo
-        .config()
-        .ok()
-        .and_then(|config| config.get_string(key).ok())
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+fn native_config(service: &GitService, options: &[&str]) -> Result<Option<String>, GitError> {
+    let mut args = vec!["config"];
+    args.extend_from_slice(options);
+    let output = super::process::spawn_git_command(
+        &command_dir(&service.repo)?,
+        &args,
+        "read push configuration",
+    )?;
+    match output.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8(output.stdout)
+                .map_err(|e| GitError::Other(e.to_string()))?
+                .trim_end_matches(['\r', '\n'])
+                .to_owned(),
+        )),
+        Some(1) => Ok(None),
+        _ => Err(GitError::Other(process_output_detail(&output))),
+    }
 }
 
-fn has_upstream_config(service: &GitService, target: &PushTarget) -> bool {
-    config_string(service, &format!("branch.{}.merge", target.local_branch)).is_some()
+fn config_string(service: &GitService, key: &str) -> Result<Option<String>, GitError> {
+    native_config(service, &["--get", key])
+}
+
+fn has_upstream_config(service: &GitService, target: &PushTarget) -> Result<bool, GitError> {
+    Ok(config_string(service, &format!("branch.{}.merge", target.local_branch))?.is_some())
 }
 
 fn configured_push_remote(
@@ -316,10 +341,10 @@ fn configured_push_remote(
     branch_name: &str,
     upstream_remote: Option<&str>,
 ) -> Result<String, GitError> {
-    if let Some(remote) = config_string(service, &format!("branch.{branch_name}.pushRemote")) {
+    if let Some(remote) = config_string(service, &format!("branch.{branch_name}.pushRemote"))? {
         return Ok(remote);
     }
-    if let Some(remote) = config_string(service, "remote.pushDefault") {
+    if let Some(remote) = config_string(service, "remote.pushDefault")? {
         return Ok(remote);
     }
     if let Some(remote) = upstream_remote {
@@ -395,7 +420,7 @@ fn run_git_push(
         PushMode::Normal => (),
         PushMode::Force => {
             args.push("--force");
-            if !has_upstream_config(service, &target) {
+            if !has_upstream_config(service, &target)? {
                 args.push("--set-upstream");
             }
         }
@@ -410,29 +435,50 @@ fn run_git_push(
         Some(NETWORK_TIMEOUT),
         &[("LC_ALL", "C")],
     )?;
+    push_result(
+        &output,
+        &target.local_branch,
+        &target.remote_name,
+        !matches!(mode, PushMode::Force),
+    )
+}
+
+fn push_result(
+    output: &std::process::Output,
+    branch: &str,
+    remote: &str,
+    offer_force: bool,
+) -> Result<PushOutcome, GitError> {
     if output.status.success() {
         return Ok(PushOutcome::Pushed);
     }
-    if !matches!(mode, PushMode::Force) && rejected_as_behind(&output.stdout) {
-        return Ok(PushOutcome::BehindRemote(target));
+    if offer_force {
+        let source = format!("refs/heads/{branch}:refs/heads/");
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let Some((refs, reason)) = line
+                .strip_prefix("!\t")
+                .and_then(|row| row.split_once('\t'))
+            else {
+                continue;
+            };
+            if matches!(
+                reason,
+                "[rejected] (non-fast-forward)" | "[rejected] (fetch first)"
+            ) {
+                if let Some(destination) = refs.strip_prefix(&source) {
+                    return Ok(PushOutcome::BehindRemote(PushTarget {
+                        local_branch: branch.into(),
+                        remote_name: remote.into(),
+                        remote_branch: destination.into(),
+                    }));
+                }
+            }
+        }
     }
     Err(GitError::Other(format!(
         "push failed: {}",
-        process_output_detail(&output)
+        process_output_detail(output)
     )))
-}
-
-fn rejected_as_behind(stdout: &[u8]) -> bool {
-    String::from_utf8_lossy(stdout)
-        .lines()
-        .filter_map(|line| line.strip_prefix("!\t"))
-        .filter_map(|line| line.split_once('\t'))
-        .any(|(_, why)| {
-            matches!(
-                why,
-                "[rejected] (non-fast-forward)" | "[rejected] (fetch first)"
-            )
-        })
 }
 
 #[cfg(test)]
@@ -498,6 +544,45 @@ mod tests {
         let pushed_oid = commit_all(&repo, "local ahead");
 
         (temp_repo, upstream_temp, fork_temp, base_oid, pushed_oid)
+    }
+
+    #[test]
+    fn push_default_selects_the_branch_and_refuses_unsafe_defaults() {
+        let (temp, repo) = init_test_repo("push_default_destination");
+        ensure_main_checked_out(&repo);
+        let (remote, bare) = init_bare_test_repo("push_default_destination_remote");
+        add_file_remote(&repo, "origin", remote.path_str());
+        push_refspec(&repo, "origin", "refs/heads/main:refs/heads/main");
+        fetch_remote(&repo, "origin");
+        let base = bare_branch_target(remote.path_str(), "main");
+        create_branch(&repo, "feature");
+        checkout_branch_for_setup(&repo, "feature");
+        repo.find_branch("feature", BranchType::Local)
+            .unwrap()
+            .set_upstream(Some("origin/main"))
+            .unwrap();
+        write_file(&temp.path, "tracked.txt", "feature change");
+        let tip = commit_all(&repo, "feature only");
+        let service = GitService::open(temp.path_str()).unwrap();
+        for policy in ["simple", "nothing"] {
+            repo.config()
+                .unwrap()
+                .set_str("push.default", policy)
+                .unwrap();
+            assert!(push_current_branch(&service).is_err());
+            assert_eq!(bare_branch_target(remote.path_str(), "main"), base);
+            assert!(bare.find_reference("refs/heads/feature").is_err());
+        }
+        repo.config()
+            .unwrap()
+            .set_str("push.default", "current")
+            .unwrap();
+        assert!(matches!(
+            push_current_branch(&service).unwrap(),
+            PushOutcome::Pushed
+        ));
+        assert_eq!(bare_branch_target(remote.path_str(), "feature"), tip);
+        assert_eq!(bare_branch_target(remote.path_str(), "main"), base);
     }
 
     #[test]

@@ -143,10 +143,7 @@ pub(super) fn can_fast_forward_current_to(service: &GitService, target_branch: &
         return false;
     };
     current_oid != target_oid
-        && service
-            .repo
-            .graph_descendant_of(target_oid, current_oid)
-            .unwrap_or(false)
+        && super::helpers::is_ancestor(&service.repo, current_oid, target_oid).unwrap_or(false)
 }
 
 fn load_commits(

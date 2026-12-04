@@ -1,5 +1,6 @@
 mod autostash;
 mod checkout;
+mod checkout_backup;
 mod cherry_pick;
 mod conflict_resolution;
 mod diff;

@@ -650,6 +650,17 @@ pub(super) fn with_saved_paths(
         }
         operation()
     })();
+    finish_saved_paths(workdir, scratch, originals, result)
+}
+
+/// Publish the operation or put the saved filesystem entries back without
+/// passing their bytes through Git's checkout filters a second time.
+pub(super) fn finish_saved_paths(
+    workdir: &Path,
+    scratch: tempfile::TempDir,
+    originals: Vec<(std::path::PathBuf, Option<std::path::PathBuf>)>,
+    result: Result<(), GitError>,
+) -> Result<(), GitError> {
     if let Err(failure) = result {
         let mut errors = Vec::new();
         for (i, (path, backup)) in originals.into_iter().enumerate().rev() {
