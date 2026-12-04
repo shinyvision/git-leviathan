@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 
-use super::process::spawn_git_command;
 use crate::core::WorktreeInfo;
 use crate::services::git::helpers::{command_dir, process_output_detail, wrap_git2_error};
 use crate::services::{
@@ -80,24 +79,24 @@ fn registered_worktrees(service: &GitService) -> Result<Vec<(WorktreeInfo, PathB
         .repo
         .worktrees()
         .map_err(|e| wrap_git2_error("enumerate worktrees", e))?;
-    for i in 0..names.len() {
-        let Some(name) = names.get(i) else {
-            continue;
-        };
-        let Ok(worktree) = service.repo.find_worktree(name) else {
-            continue;
-        };
-        let is_locked = matches!(
-            worktree.is_locked(),
-            Ok(git2::WorktreeLockStatus::Locked(_))
-        );
-        let path = worktree.path().to_path_buf();
-        let is_prunable = worktree.is_prunable(None).unwrap_or(false);
-        // A linked worktree's administrative HEAD remains authoritative even
-        // when its drive is disconnected or its former path is reused.
-        let admin = primary.path().join("worktrees").join(name);
-        let head = std::fs::read_to_string(admin.join("HEAD"))
-            .map_err(|e| GitError::Other(format!("read HEAD for worktree '{name}': {e}")))?;
+    for name in names.iter_bytes() {
+        let admin = primary
+            .path()
+            .join("worktrees")
+            .join(super::paths::native_bytes(name));
+        let path = registered_path(&admin)?;
+        let is_locked = admin
+            .join("locked")
+            .try_exists()
+            .map_err(|e| GitError::Other(e.to_string()))?;
+        let is_prunable = !is_locked
+            && !path
+                .try_exists()
+                .map_err(|e| GitError::Other(e.to_string()))?;
+        // Administrative HEAD remains authoritative even if this path is offline or reused.
+        let head = std::fs::read_to_string(admin.join("HEAD")).map_err(|e| {
+            GitError::Other(format!("read HEAD for worktree '{}': {e}", path.display()))
+        })?;
         let (head_hash, branch_name) =
             if let Some(reference) = head.trim_end().strip_prefix("ref: ") {
                 let hash = primary
@@ -117,10 +116,9 @@ fn registered_worktrees(service: &GitService) -> Result<Vec<(WorktreeInfo, PathB
                     reserved_branch(&admin).unwrap_or_else(|| "HEAD".into()),
                 )
             };
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
         results.push((
             WorktreeInfo {
-                path: canonical,
+                path,
                 branch_name,
                 head_hash,
                 is_primary: false,
@@ -132,6 +130,32 @@ fn registered_worktrees(service: &GitService) -> Result<Vec<(WorktreeInfo, PathB
     }
 
     Ok(results)
+}
+
+fn registered_path(admin: &Path) -> Result<PathBuf, GitError> {
+    let bytes = std::fs::read(admin.join("gitdir"))
+        .map_err(|e| GitError::Other(format!("read registered worktree link: {e}")))?;
+    let link = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let link = super::paths::native_bytes(link.strip_suffix(b"\r").unwrap_or(link));
+    let parent = link
+        .parent()
+        .ok_or_else(|| GitError::Other("empty registered worktree link".into()))?;
+    if parent.is_absolute() {
+        return Ok(parent.to_owned());
+    }
+    // Resolve Git's relative link lexically. Resolving symlinks here could
+    // conflate two registrations when a formerly offline path is reused.
+    let mut path = admin.to_owned();
+    for component in parent.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                path.pop();
+            }
+            std::path::Component::CurDir => {}
+            _ => path.push(component.as_os_str()),
+        }
+    }
+    Ok(path)
 }
 
 fn primary_head_info(repo: &git2::Repository) -> (String, String) {
@@ -348,6 +372,50 @@ pub(super) fn add_worktree(
     Ok(())
 }
 
+/// Keep the registered spelling until the administrative identity is known.
+fn registered_target(
+    service: &GitService,
+    path: &Path,
+) -> Result<(WorktreeInfo, PathBuf), GitError> {
+    let absolute = std::path::absolute(path).map_err(|e| GitError::Other(e.to_string()))?;
+    let mut registrations = registered_worktrees(service)?;
+    // Match the exact registered name before considering an alternate spelling.
+    let index = registrations
+        .iter()
+        .position(|(wt, _)| wt.path == absolute)
+        .or_else(|| {
+            let canonical = path.canonicalize().ok()?;
+            registrations
+                .iter()
+                .position(|(wt, _)| wt.path == canonical)
+        })
+        .ok_or_else(|| {
+            GitError::Other(format!("no worktree registered at '{}'", path.display()))
+        })?;
+    Ok(registrations.swap_remove(index))
+}
+
+fn verify_directory(path: &Path, admin: &Path) -> Result<(), GitError> {
+    let expected = admin.canonicalize().map_err(|e| {
+        GitError::Other(format!("locate registration for '{}': {e}", path.display()))
+    })?;
+    let actual = open_repository(path)
+        .ok()
+        .and_then(|repo| repo.path().canonicalize().ok());
+    if actual.as_deref() != Some(&expected) {
+        return Err(GitError::Other(format!(
+            "'{}' no longer contains its registered worktree",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_worktree(service: &GitService, path: &Path) -> Result<(), GitError> {
+    let (wt, admin) = registered_target(service, path)?;
+    verify_directory(&wt.path, &admin)
+}
+
 /// Remove a linked worktree by path.
 ///
 /// - If `path` is the primary workdir, returns `Ok(())` without touching
@@ -357,95 +425,60 @@ pub(super) fn add_worktree(
 ///   before pruning. The branch reference the worktree pointed at is
 ///   left in place.
 pub(super) fn remove_worktree(service: &GitService, path: &Path) -> Result<(), GitError> {
-    let (canonical, missing) = match path.canonicalize() {
-        Ok(path) => (path, false),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
-            std::path::absolute(path).map_err(|e| GitError::Other(e.to_string()))?,
-            true,
-        ),
-        Err(e) => {
-            return Err(GitError::Other(format!(
-                "canonicalize '{}': {e}",
-                path.display()
-            )))
-        }
-    };
-
-    if primary_repository_path(&service.repo)? == canonical {
+    let (wt, admin) = registered_target(service, path)?;
+    if wt.is_primary {
         return Ok(());
     }
-
-    let names = service
-        .repo
-        .worktrees()
-        .map_err(|e| wrap_git2_error("enumerate worktrees", e))?;
-    let mut found_name: Option<String> = None;
-    for i in 0..names.len() {
-        let Some(name) = names.get(i) else {
-            continue;
-        };
-        let wt = service
-            .repo
-            .find_worktree(name)
-            .map_err(|e| wrap_git2_error(&format!("find worktree '{name}'"), e))?;
-        let matches = if missing {
-            wt.path() == canonical
-        } else {
-            wt.path().canonicalize().ok().as_deref() == Some(canonical.as_path())
-        };
-        if matches {
-            found_name = Some(name.to_string());
-            break;
+    match std::fs::symlink_metadata(&wt.path) {
+        Ok(_) => verify_directory(&wt.path, &admin)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && wt.is_prunable => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(GitError::Other(format!(
+                "worktree '{}' is unavailable and its registration is reserved",
+                wt.path.display()
+            )));
+        }
+        Err(e) => {
+            return Err(GitError::Other(format!(
+                "inspect '{}': {e}",
+                wt.path.display()
+            )))
         }
     }
-    let name = found_name.ok_or_else(|| {
-        GitError::Other(format!("no worktree registered at '{}'", path.display(),))
-    })?;
-
-    let wt = service
-        .repo
-        .find_worktree(&name)
-        .map_err(|e| wrap_git2_error(&format!("find worktree '{name}'"), e))?;
-    let lock_status = wt
-        .is_locked()
-        .map_err(|e| wrap_git2_error(&format!("check lock status for worktree '{name}'"), e))?;
-    if missing
-        && (matches!(lock_status, git2::WorktreeLockStatus::Locked(_))
-            || !wt
-                .is_prunable(None)
-                .map_err(|e| wrap_git2_error("check prunable worktree", e))?)
-    {
-        return Err(GitError::Other(format!(
-            "worktree '{name}' is unavailable and its registration is reserved"
-        )));
-    }
-    let repo_dir = command_dir(&service.repo)?;
-    let target = canonical
-        .to_str()
-        .ok_or_else(|| GitError::Other("invalid worktree path".into()))?;
-    if let git2::WorktreeLockStatus::Locked(_) = &lock_status {
-        wt.unlock()
-            .map_err(|e| wrap_git2_error("unlock worktree", e))?;
-    }
-    let result = spawn_git_command(
-        &repo_dir,
-        &["worktree", "remove", "--", target],
-        "remove worktree",
-    )
-    .and_then(|output| {
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(GitError::Other(process_output_detail(&output)))
-        }
-    });
-    if let Err(error) = result {
-        if let git2::WorktreeLockStatus::Locked(reason) = lock_status {
-            wt.lock(reason.as_deref()).map_err(|e| {
-                GitError::Other(format!("{error}; could not restore worktree lock: {e}"))
+    let mut command = std::process::Command::new("git");
+    command
+        .current_dir(command_dir(&service.repo)?)
+        .args(["worktree", "remove", "--"])
+        .arg(&wt.path);
+    let lock = admin.join("locked");
+    let saved_lock = if wt.is_locked {
+        // Temporarily move the exact lock file. Git and libgit2 format lock
+        // reasons differently, and the original bytes may not be UTF-8.
+        let saved =
+            tempfile::NamedTempFile::new_in(admin.parent().expect("linked worktree registration"))
+                .map_err(|e| GitError::Other(format!("save worktree lock: {e}")))?
+                .into_temp_path();
+        std::fs::rename(&lock, &saved)
+            .map_err(|e| GitError::Other(format!("unlock worktree: {e}")))?;
+        Some(saved)
+    } else {
+        None
+    };
+    let result =
+        super::process::capture_program(command, "remove worktree", None).and_then(|out| {
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(GitError::Other(process_output_detail(&out)))
+            }
+        });
+    if let Err(failure) = result {
+        if let Some(saved) = saved_lock {
+            saved.persist_noclobber(&lock).map_err(|e| {
+                GitError::Other(format!("{failure}; could not restore worktree lock: {e}"))
             })?;
         }
-        return Err(error);
+        return Err(failure);
     }
 
     Ok(())
@@ -453,6 +486,7 @@ pub(super) fn remove_worktree(service: &GitService, path: &Path) -> Result<(), G
 
 #[cfg(test)]
 mod tests {
+    use super::super::process::spawn_git_command;
     use super::*;
     use crate::services::git::GitService;
     use crate::services::test_support::init_test_repo;
@@ -904,6 +938,57 @@ mod tests {
 
         let result = add_worktree(&service, &wt_path, Some("feature-y"), "HEAD");
         assert!(result.is_err(), "add should reject non-empty target");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aliased_offline_and_non_utf8_worktrees_keep_their_own_registration() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let (temp, repo) = init_test_repo("worktree_identities");
+        let primary = repo.head().unwrap().shorthand().unwrap().to_owned();
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let offline = root.path().join("offline");
+        let backup = root.path().join("disconnected");
+        let live = root
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"legacy-\xe9"));
+        add_worktree(&service, &offline, Some("offline"), &primary).unwrap();
+        repo.find_worktree("offline")
+            .unwrap()
+            .lock(Some("offline drive"))
+            .unwrap();
+        std::fs::rename(&offline, &backup).unwrap();
+        let add = std::process::Command::new("git")
+            .current_dir(&temp.path)
+            .args(["worktree", "add", "-b", "live", "--"])
+            .arg(&live)
+            .arg("HEAD")
+            .output()
+            .unwrap();
+        assert!(add.status.success());
+        symlink(&live, &offline).unwrap();
+        let rows = list_worktrees(&service).unwrap();
+        assert!(rows
+            .iter()
+            .any(|row| row.path == live && row.branch_name == "live"));
+        assert!(rows
+            .iter()
+            .any(|row| row.path == offline && row.branch_name == "offline"));
+        assert!(service.checkout_branch("live").is_err());
+        assert_eq!(
+            service.current_branch_name().as_deref(),
+            Some(primary.as_str())
+        );
+        assert!(validate_worktree(&service, &offline).is_err());
+        assert!(validate_worktree(&service, &live).is_ok());
+        assert!(remove_worktree(&service, &offline).is_err());
+        assert!(live.is_dir());
+        assert!(repo.path().join("worktrees/offline/locked").is_file());
+        std::fs::remove_file(&offline).unwrap();
+        remove_worktree(&service, &live).unwrap();
+        assert!(!live.exists());
+        assert!(backup.is_dir());
     }
 
     #[test]

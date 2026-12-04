@@ -6,6 +6,7 @@ use super::read::RepoRead;
 
 /// Real git-worktree operations. Distinct from `WorkingTreeOps` (staging/dirty).
 pub trait GitWorktreeOps: RepoRead {
+    fn validate_worktree(&self, path: &std::path::Path) -> Result<(), GitError>;
     fn list_worktrees(&self) -> Result<Vec<WorktreeInfo>, GitError>;
     fn add_worktree(
         &self,

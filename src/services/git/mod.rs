@@ -7,6 +7,7 @@ mod conflict_resolution;
 mod diff;
 mod effective_trees;
 mod fetch;
+mod fetch_specs;
 mod helpers;
 mod hooks;
 mod loader;
@@ -214,6 +215,10 @@ impl GitService {
 
     pub fn can_fast_forward_to(&self, target_branch: &str) -> bool {
         loader::can_fast_forward_current_to(self, target_branch)
+    }
+
+    pub fn validate_worktree(&self, path: &std::path::Path) -> Result<(), GitError> {
+        worktrees::validate_worktree(self, path)
     }
 
     pub fn list_worktrees(&self) -> Result<Vec<crate::core::WorktreeInfo>, GitError> {
@@ -1109,6 +1114,74 @@ mod tests {
     }
 
     #[test]
+    fn negative_fetch_rules_preserve_tracking_and_exclude_private_branches() {
+        let (temp, repo) = init_test_repo("fetch_exclusion");
+        let (server_path, server) = init_bare_test_repo("fetch_exclusion_server");
+        add_remote(&repo, "origin", server_path.path_str());
+        push_refspec(&repo, "origin", "HEAD:refs/heads/review");
+        let tip = server.refname_to_id("refs/heads/review").unwrap();
+        for name in ["refs/heads/public", "refs/heads/private/draft"] {
+            server.reference(name, tip, false, "server update").unwrap();
+        }
+        let local = repo.head().unwrap().shorthand().unwrap().to_owned();
+        repo.find_branch(&local, git2::BranchType::Local)
+            .unwrap()
+            .set_upstream(Some("origin/review"))
+            .unwrap();
+        let added = process::spawn_git_command(
+            temp.path_str(),
+            &[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "^refs/heads/private/*",
+            ],
+            "set exclusion",
+        )
+        .unwrap();
+        assert!(added.status.success());
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        service.fetch_remote_refs("origin").unwrap();
+        assert!(repo
+            .find_reference("refs/remotes/origin/private/draft")
+            .is_err());
+        assert_eq!(
+            repo.refname_to_id("refs/remotes/origin/public").unwrap(),
+            tip
+        );
+        assert_eq!(
+            service
+                .load_repo(20)
+                .refs
+                .iter()
+                .find(|r| r.is_current)
+                .unwrap()
+                .upstream_ref
+                .as_deref(),
+            Some("origin/review")
+        );
+        assert!(service
+            .rename_branch("origin/review", "private/renamed", true)
+            .is_err());
+        service
+            .rename_branch("origin/review", "renamed", true)
+            .unwrap();
+        assert_eq!(
+            repo.refname_to_id("refs/remotes/origin/renamed").unwrap(),
+            tip
+        );
+        assert_eq!(
+            repo.config()
+                .unwrap()
+                .get_string(&format!("branch.{local}.merge"))
+                .unwrap(),
+            "refs/heads/renamed"
+        );
+        assert!(server.find_reference("refs/heads/review").is_err());
+        assert!(server.find_reference("refs/heads/private/draft").is_ok());
+    }
+
+    #[test]
     fn tag_inventory_uses_all_push_destinations_and_preserves_tag_names() {
         let (temp, repo) = init_test_repo("tag_push_urls");
         let (origin, _) = init_bare_test_repo("tag_fetch_server");
@@ -1534,6 +1607,13 @@ mod tests {
             bare.find_reference("refs/heads/taken").unwrap().target(),
             Some(origin_oid)
         );
+        bare.reference("refs/heads/same-tip", fork_oid, false, "same revision")
+            .unwrap();
+        assert!(service
+            .rename_branch("fork/main", "same-tip", true)
+            .is_err());
+        assert_eq!(bare.refname_to_id("refs/heads/main").unwrap(), fork_oid);
+        assert_eq!(bare.refname_to_id("refs/heads/same-tip").unwrap(), fork_oid);
         service
             .rename_branch("fork/main", "renamed", true)
             .expect("rename should target exact fork ref");

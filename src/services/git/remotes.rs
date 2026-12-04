@@ -2,6 +2,21 @@ use super::helpers::wrap_git2_error;
 use super::GitService;
 use crate::services::git_error::GitError;
 
+pub(super) fn ensure_remote_exists(service: &GitService, name: &str) -> Result<(), GitError> {
+    if name.trim().is_empty() {
+        return Err(GitError::Other("remote name cannot be empty".into()));
+    }
+    let names = service
+        .repo
+        .remotes()
+        .map_err(|e| wrap_git2_error("list remotes", e))?;
+    if names.iter().flatten().any(|entry| entry == name) {
+        Ok(())
+    } else {
+        Err(GitError::Other(format!("remote '{name}' does not exist")))
+    }
+}
+
 pub(super) fn add_remote(
     service: &mut GitService,
     name: &str,
@@ -19,7 +34,7 @@ pub(super) fn add_remote(
         return Err(GitError::Other("pull URL cannot be empty".to_string()));
     }
 
-    if service.repo.find_remote(name).is_ok() {
+    if service.list_remotes().iter().any(|remote| remote == name) {
         return Err(GitError::Other(format!(
             "a remote named '{}' already exists",
             name

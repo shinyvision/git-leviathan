@@ -44,17 +44,7 @@ pub(super) fn fetch_all_refs(service: &GitService) -> Result<(), GitError> {
 }
 
 pub(super) fn fetch_remote_refs(service: &GitService, remote_name: &str) -> Result<(), GitError> {
-    if remote_name.is_empty() {
-        return Err(GitError::Other("remote name cannot be empty".to_string()));
-    }
-
-    {
-        let _remote = service
-            .repo
-            .find_remote(remote_name)
-            .map_err(|e| wrap_git2_error(&format!("find remote '{remote_name}'"), e))?;
-    }
-
+    super::remotes::ensure_remote_exists(service, remote_name)?;
     fetch_configured_remote(service, remote_name)
 }
 

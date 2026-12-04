@@ -62,10 +62,16 @@ impl GatewayFleet {
     /// Build (or fetch cached) gateway for `path`. Does NOT change the active
     /// pointer — caller follows with `swap_active` if appropriate.
     pub(crate) fn ensure(&mut self, path: PathBuf) -> Result<&SharedRepositoryGateway, GitError> {
-        Ok(self.gateways.entry(path.clone()).or_insert_with(|| {
-            let path_str = path.to_string_lossy().to_string();
-            GitRepositoryGateway::from_path(path_str)
-        }))
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| {
+                GitError::Other(format!("repository path is not UTF-8: {}", path.display()))
+            })?
+            .to_owned();
+        Ok(self
+            .gateways
+            .entry(path)
+            .or_insert_with(|| GitRepositoryGateway::from_path(path_str)))
     }
 
     /// Requires `ensure(path)` first — errors if the path isn't cached.

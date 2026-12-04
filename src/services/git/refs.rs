@@ -22,8 +22,38 @@ pub(super) fn split_tracking_ref<'a>(
     }
 }
 
+/// Ask Git to resolve upstreams in bulk, including custom mappings and fetch exclusions.
+pub(super) fn local_upstreams(
+    service: &GitService,
+) -> Result<std::collections::BTreeMap<String, String>, crate::services::GitError> {
+    let output = super::process::spawn_git_command(
+        &super::helpers::command_dir(&service.repo)?,
+        &[
+            "for-each-ref",
+            "--format=%(refname:lstrip=2)%09%(upstream)",
+            "refs/heads/",
+        ],
+        "resolve branch upstreams",
+    )?;
+    if !output.status.success() {
+        return Err(crate::services::GitError::Other(
+            super::helpers::process_output_detail(&output),
+        ));
+    }
+    // Git ref names cannot contain tabs or newlines.
+    Ok(output
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter_map(|line| {
+            let (name, upstream) = std::str::from_utf8(line).ok()?.split_once('\t')?;
+            (!upstream.is_empty()).then(|| (name.to_owned(), upstream.to_owned()))
+        })
+        .collect())
+}
+
 pub(super) fn load_refs(service: &GitService) -> Vec<RepoRef> {
     let mut refs = Vec::new();
+    let upstreams = local_upstreams(service).unwrap_or_default();
 
     if let Ok(branches) = service.repo.branches(Some(BranchType::Local)) {
         for branch_result in branches.flatten() {
@@ -43,10 +73,12 @@ pub(super) fn load_refs(service: &GitService) -> Vec<RepoRef> {
                 target_hash,
                 remote_name: None,
                 is_current: branch.is_head(),
-                upstream_ref: branch
-                    .upstream()
-                    .ok()
-                    .and_then(|up| up.name().ok().flatten().map(|s| s.to_string())),
+                upstream_ref: upstreams.get(&name).map(|up| {
+                    up.strip_prefix("refs/remotes/")
+                        .or_else(|| up.strip_prefix("refs/heads/"))
+                        .unwrap_or(up)
+                        .to_owned()
+                }),
             });
         }
     }

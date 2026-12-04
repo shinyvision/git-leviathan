@@ -34,8 +34,9 @@ pub(super) fn checkout_remote_branch(
     // If a local branch is already tracking this remote ref (possibly under a
     // different name, e.g. after a remote rename), treat the checkout as if
     // the user had clicked that local's upstream — reuse the tracking local.
+    let upstreams = super::refs::local_upstreams(service)?;
     let effective_local_name =
-        local_tracking_name_for(service, &remote_ref)?.unwrap_or(remote_branch_name);
+        local_tracking_name_for(service, &remote_ref, &upstreams)?.unwrap_or(remote_branch_name);
     let branch_name = effective_local_name.as_str();
 
     if service
@@ -49,10 +50,10 @@ pub(super) fn checkout_remote_branch(
 
     let local_oid = {
         let local = find_branch_or(&service.repo, branch_name, BranchType::Local)?;
-        let local_ref = format!("refs/heads/{branch_name}");
         let selected = format!("refs/remotes/{remote_ref}");
-        if let Ok(upstream) = service.repo.branch_upstream_name(&local_ref) {
-            if let Some(other) = upstream.as_str().filter(|name| *name != selected) {
+        if let Some(upstream) = upstreams.get(branch_name) {
+            if upstream != &selected {
+                let other = upstream.as_str();
                 let other = other
                     .strip_prefix("refs/remotes/")
                     .or_else(|| other.strip_prefix("refs/heads/"))
@@ -249,9 +250,9 @@ pub(super) fn delete_branch_all(
         return Err(GitError::CantDeleteHead(branch_name.to_owned()));
     }
     ensure_branch_not_in_other_worktree(service, branch_name)?;
-    let upstream = repo.branch_upstream_name(&local_ref).ok();
+    let upstreams = super::refs::local_upstreams(service)?;
     let target = match selected_remote
-        .or_else(|| upstream.as_ref()?.as_str()?.strip_prefix("refs/remotes/"))
+        .or_else(|| upstreams.get(branch_name)?.strip_prefix("refs/remotes/"))
     {
         Some(exact) => Some(
             resolve_exact_remote_ref(service, exact)?
@@ -491,30 +492,17 @@ fn remote_ref_candidate(input: &str) -> (&str, bool) {
 fn local_tracking_name_for(
     service: &GitService,
     remote_ref: &str,
+    upstreams: &std::collections::BTreeMap<String, String>,
 ) -> Result<Option<String>, GitError> {
-    let mut matching = Vec::new();
     let selected = format!("refs/remotes/{remote_ref}");
-    let branches = service
-        .repo
-        .branches(Some(BranchType::Local))
-        .map_err(|e| wrap_git2_error("list local branches", e))?;
-
-    for branch_result in branches {
-        let (branch, _) =
-            branch_result.map_err(|e| wrap_git2_error("iterate local branches", e))?;
-
-        let upstream = match branch.upstream() {
-            Ok(upstream) => upstream,
-            Err(_) => continue,
-        };
-        if upstream.get().name() != Some(selected.as_str()) {
-            continue;
-        }
-        if let Ok(Some(local_name)) = branch.name() {
-            if branch.is_head() {
-                return Ok(Some(local_name.to_owned()));
-            }
-            matching.push(local_name.to_owned());
+    let mut matching: Vec<_> = upstreams
+        .iter()
+        .filter(|(_, up)| **up == selected)
+        .map(|(name, _)| name.clone())
+        .collect();
+    if let Some(current) = service.current_branch_name() {
+        if matching.contains(&current) {
+            return Ok(Some(current));
         }
     }
 
@@ -571,29 +559,25 @@ pub(super) fn remote_branch_destination(
     remote_ref: &str,
 ) -> Result<Option<(String, String)>, GitError> {
     let tracking_ref = format!("refs/remotes/{remote_ref}");
-    let remote_name = match service.repo.branch_remote_name(&tracking_ref) {
-        Ok(name) => name,
-        Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
-        Err(error) => return Err(wrap_git2_error("find tracking remote", error)),
-    };
-    let remote_name = remote_name
-        .as_str()
-        .ok_or_else(|| GitError::Other("remote name is not UTF-8".into()))?;
-    let remote = service
+    let mut matching = std::collections::BTreeSet::new();
+    let remotes = service
         .repo
-        .find_remote(remote_name)
-        .map_err(|e| wrap_git2_error("find remote", e))?;
-    let old_ref = remote
-        .refspecs()
-        .find(|spec| spec.direction() == git2::Direction::Fetch && spec.dst_matches(&tracking_ref))
-        .ok_or_else(|| GitError::RemoteBranchNotFound(remote_ref.into()))?
-        .rtransform(&tracking_ref)
-        .map_err(|e| wrap_git2_error("resolve remote branch", e))?;
-    let old_ref = old_ref
-        .as_str()
-        .filter(|name| name.starts_with("refs/heads/"))
-        .ok_or_else(|| GitError::RemoteBranchNotFound(remote_ref.into()))?;
-    Ok(Some((remote_name.to_owned(), old_ref.to_owned())))
+        .remotes()
+        .map_err(|e| wrap_git2_error("list tracking remotes", e))?;
+    for remote in remotes.iter().flatten() {
+        let specs = super::fetch_specs::FetchSpecs::load(service, remote)?;
+        matching.extend(
+            specs
+                .sources(&tracking_ref)
+                .map(|source| (remote.to_owned(), source)),
+        );
+    }
+    if matching.len() > 1 {
+        return Err(GitError::Other(format!(
+            "more than one remote branch maps to '{tracking_ref}'"
+        )));
+    }
+    Ok(matching.pop_first())
 }
 
 fn delete_remote_branch_ref(service: &GitService, remote_ref: &str) -> Result<(), GitError> {

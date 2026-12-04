@@ -35,6 +35,12 @@ pub(in crate::screens::repository) fn focus_swap_to_worktree(
 ) -> Task<Message> {
     use crate::services::COMMIT_LOAD_LIMIT;
 
+    if let Err(e) = ctx.fleet.primary().validate_worktree(&path) {
+        return Task::done(Message::show_toast(crate::toast::ToastData::error(
+            "Cannot focus worktree",
+            e.to_string(),
+        )));
+    }
     if let Err(e) = ctx.fleet.ensure(path.clone()) {
         eprintln!("git_leviathan: ensure gateway failed: {e}");
         return Task::done(Message::show_toast(crate::toast::ToastData::error(

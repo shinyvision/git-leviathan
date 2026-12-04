@@ -5,7 +5,6 @@ use super::{
     GitService,
 };
 use crate::services::GitError;
-use git2::BranchType;
 
 /// Create the new remote head and remove the old one in one push. Both
 /// leases refer to the state the user selected when initiating the rename.
@@ -113,7 +112,10 @@ pub(super) fn change_servers(
             }
         }
     }
-    if let [server] = endpoints.as_slice() {
+    // Git skips a destination lease when the target already has the desired
+    // object. Even a single-server rename must check that the new name is free.
+    if endpoints.len() == 1 && (old_ref.is_none() || new_ref.is_none()) {
+        let server = &endpoints[0];
         let result = push_change(&dir, &server.push_to, old_ref, new_ref, expected);
         if let (Err(_), Some(name), None) = (&result, old_ref, new_ref) {
             // A stale local row may refer to a branch already deleted on the server.
@@ -170,13 +172,17 @@ pub(super) fn change_servers(
         if old.is_none() && new == expected.filter(|_| new_ref.is_some()) {
             continue;
         }
-        if new.is_some()
-            || (old_ref.is_some() && (old.is_none() || expected.is_some_and(|id| old != Some(id))))
-        {
+        if let (Some(name), Some(_)) = (new_ref, new) {
             return Err(GitError::Other(format!(
-                "a push destination has a different revision for '{}'. Refresh before retrying.",
-                old_ref.or(new_ref).unwrap_or_default()
+                "a push destination already contains '{name}'"
             )));
+        }
+        if let Some(name) = old_ref {
+            if old.is_none() || expected.is_some_and(|id| old != Some(id)) {
+                return Err(GitError::Other(format!(
+                    "a push destination has a different revision for '{name}'. Refresh before retrying."
+                )));
+            }
         }
         let tip = old
             .or(expected)
@@ -211,7 +217,9 @@ fn push_change(
     new: Option<&str>,
     tip: Option<git2::Oid>,
 ) -> Result<(), GitError> {
-    let mut args = vec!["push".to_owned()];
+    // These commands operate on exact selected references. Do not send other
+    // annotated tags as a side effect of a rename, deletion, or tag push.
+    let mut args = vec!["push".to_owned(), "--no-follow-tags".to_owned()];
     if old.is_some() && new.is_some() {
         args.push("--atomic".into());
     }
@@ -250,23 +258,13 @@ fn prepare_tracking_refs<'a>(
     tip: git2::Oid,
     fetch_updates: &[FetchSpecUpdate],
 ) -> Result<git2::Transaction<'a>, GitError> {
-    let remote = service
-        .repo
-        .find_remote(remote_name)
-        .map_err(|e| wrap_git2_error("find remote fetch mappings", e))?;
+    let specs = super::fetch_specs::FetchSpecs::load(service, remote_name)?;
     let mut edits = std::collections::BTreeMap::new();
     for (src, value) in
         std::iter::once((old_ref, None)).chain(new_ref.map(|name| (name, Some(tip))))
     {
-        for mapping in remote.refspecs().filter(|m| {
-            m.direction() == git2::Direction::Fetch && m.dst().is_some() && m.src_matches(src)
-        }) {
-            let name = mapping
-                .transform(src)
-                .map_err(|e| wrap_git2_error("map tracking reference", e))?;
-            if let Some(name) = name.as_str().filter(|n| n.starts_with("refs/remotes/")) {
-                edits.insert(name.to_owned(), value);
-            }
+        for name in specs.tracking_refs(src) {
+            edits.insert(name, value);
         }
     }
     for name in fetch_updates.iter().filter_map(|m| m.tracking_ref.as_ref()) {
@@ -355,24 +353,20 @@ fn renamed_fetch_specs(
     old_ref: &str,
     new_ref: &str,
 ) -> Result<Vec<FetchSpecUpdate>, GitError> {
-    let remote = service
-        .repo
-        .find_remote(remote_name)
-        .map_err(|e| wrap_git2_error("read remote fetch mappings", e))?;
+    let specs = super::fetch_specs::FetchSpecs::load(service, remote_name)?;
+    if specs.excludes(new_ref) {
+        return Err(GitError::Other(format!(
+            "the fetch rules for '{remote_name}' exclude '{new_ref}'"
+        )));
+    }
     let old_name = old_ref.strip_prefix("refs/heads/").unwrap_or(old_ref);
     let new_name = new_ref.strip_prefix("refs/heads/").unwrap_or(new_ref);
     let conventional = format!("refs/remotes/{remote_name}/{old_name}");
     let mut updates = Vec::new();
-    for spec in remote
-        .refspecs()
-        .filter(|s| s.direction() == git2::Direction::Fetch && s.src() == Some(old_ref))
-    {
-        let old = spec
-            .str()
-            .ok_or_else(|| GitError::Other("fetch mapping is not UTF-8".into()))?;
-        let mut new = format!("{}{new_ref}", if spec.is_force() { "+" } else { "" });
+    for (old, _, dst) in specs.mappings().filter(|(_, src, _)| *src == old_ref) {
+        let mut new = format!("{}{new_ref}", if old.starts_with('+') { "+" } else { "" });
         let mut tracking = None;
-        if let Some(dst) = spec.dst().filter(|d| !d.is_empty()) {
+        if !dst.is_empty() {
             let dst = if dst == conventional {
                 format!("refs/remotes/{remote_name}/{new_name}")
             } else {
@@ -397,23 +391,8 @@ fn local_branches_tracking(
     service: &GitService,
     tracking_ref: &str,
 ) -> Result<Vec<String>, GitError> {
-    let mut locals = Vec::new();
-    for entry in service
-        .repo
-        .branches(Some(BranchType::Local))
-        .map_err(|e| wrap_git2_error("list local branches", e))?
-    {
-        let (branch, _) = entry.map_err(|e| wrap_git2_error("read local branch", e))?;
-        let Some(name) = branch.get().name() else {
-            continue;
-        };
-        if service
-            .repo
-            .branch_upstream_name(name)
-            .is_ok_and(|buf| buf.as_str() == Some(tracking_ref))
-        {
-            locals.push(name.strip_prefix("refs/heads/").unwrap_or(name).to_owned());
-        }
-    }
-    Ok(locals)
+    Ok(super::refs::local_upstreams(service)?
+        .into_iter()
+        .filter_map(|(name, upstream)| (upstream == tracking_ref).then_some(name))
+        .collect())
 }

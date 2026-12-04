@@ -64,13 +64,17 @@ pub(super) fn display(path: &Path) -> String {
 }
 
 pub(super) fn native(name: &str) -> PathBuf {
+    native_bytes(&bytes(name))
+}
+
+pub(super) fn native_bytes(bytes: &[u8]) -> PathBuf {
     #[cfg(unix)]
     {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-        Path::new(OsStr::from_bytes(&bytes(name))).to_owned()
+        Path::new(OsStr::from_bytes(bytes)).to_owned()
     }
     #[cfg(not(unix))]
     {
-        PathBuf::from(String::from_utf8_lossy(&bytes(name)).into_owned())
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
     }
 }

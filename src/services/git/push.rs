@@ -1,3 +1,4 @@
+use super::remotes::ensure_remote_exists;
 use git2::BranchType;
 use std::time::Duration;
 
@@ -440,17 +441,6 @@ fn configured_push_remote(
         return Ok(remote.to_string());
     }
     default_remote(service)
-}
-
-fn ensure_remote_exists(service: &GitService, remote_name: &str) -> Result<(), GitError> {
-    if remote_name.trim().is_empty() {
-        return Err(GitError::Other("remote name cannot be empty".to_string()));
-    }
-    service
-        .repo
-        .find_remote(remote_name)
-        .map(|_| ())
-        .map_err(|e| wrap_git2_error(&format!("find remote '{remote_name}'"), e))
 }
 
 fn resolve_explicit_local_branch(service: &GitService, ref_name: &str) -> Result<String, GitError> {

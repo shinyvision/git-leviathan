@@ -512,6 +512,10 @@ impl WorkingTreeOps for GitRepositoryGateway {
 }
 
 impl GitWorktreeOps for GitRepositoryGateway {
+    fn validate_worktree(&self, path: &std::path::Path) -> Result<(), GitError> {
+        self.with_service_unlocked(|service| service.validate_worktree(path))
+    }
+
     fn list_worktrees(&self) -> Result<Vec<WorktreeInfo>, GitError> {
         self.with_service(|service| service.list_worktrees())
     }
@@ -782,11 +786,18 @@ mod tests {
         let gateway = GitRepositoryGateway::from_repo_path(temp.path_str());
         gateway.push_tag("origin", "release").unwrap();
         assert_eq!(gateway.fully_pushed_tag_remotes("release"), ["origin"]);
+        repo.config()
+            .unwrap()
+            .set_bool("push.followTags", true)
+            .unwrap();
+        repo.tag("draft", &target, &author, "unpublished", false)
+            .unwrap();
         repo.tag("release", &target, &author, "second", true)
             .unwrap();
         assert_eq!(gateway.tag_remotes_for("release"), ["origin"]);
         assert!(gateway.fully_pushed_tag_remotes("release").is_empty());
         assert!(gateway.push_tag("origin", "release").is_err());
+        assert!(server.find_reference("refs/tags/draft").is_err());
         let lock = server.path().join("refs/tags/release.lock");
         std::fs::write(&lock, b"busy").unwrap();
         let remotes = gateway.tag_remotes_for("release");
