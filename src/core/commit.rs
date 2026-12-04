@@ -1,5 +1,6 @@
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ChangeKind {
+    Renamed,
     Modified,
     Added,
     Deleted,

@@ -668,6 +668,7 @@ pub(in crate::screens::repository::panels::detail::view) fn file_row_view<'a>(
 ) -> Element<'a, Message> {
     fn make_indicator(kind: &ChangeKind) -> Element<'static, Message> {
         match kind {
+            ChangeKind::Renamed => assets::sidebar_icon(assets::SWIPE, theme::ACCENT_ORANGE),
             ChangeKind::Modified => assets::sidebar_icon(assets::PENCIL, theme::ACCENT_ORANGE),
             ChangeKind::Added => assets::sidebar_icon(assets::PLUS, theme::ACCENT_GREEN),
             ChangeKind::Deleted => assets::sidebar_icon(assets::MINUS, theme::ACCENT_RED),

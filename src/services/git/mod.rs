@@ -1735,4 +1735,39 @@ mod tests {
             .iter()
             .any(|file| file.path == "untracked.txt"));
     }
+    #[test]
+    fn resetting_other_branch_preserves_index_and_working_tree() {
+        let (temp, repo) = init_test_repo("audit_remote_reset");
+        configure_test_signature(&repo);
+        let main = repo.head().unwrap().shorthand().unwrap().to_owned();
+        create_remote_tracking_branch(&repo, "origin/topic");
+        create_branch(&repo, "topic");
+        checkout_branch_for_setup(&repo, "topic");
+        write_file(&temp.path, "topic-only", "topic\n");
+        commit_all(&repo, "topic ahead of remote");
+        checkout_branch_for_setup(&repo, &main);
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        write_file(&temp.path, "tracked.txt", "uncommitted staged draft\n");
+        service.stage_file("tracked.txt").unwrap();
+        write_file(&temp.path, "tracked.txt", "uncommitted working draft\n");
+        assert!(matches!(
+            service.checkout_remote_branch("origin/topic").unwrap(),
+            RemoteCheckoutOutcome::LocalAheadOfRemote { .. }
+        ));
+        service
+            .reset_branch_to_remote_and_checkout("topic", "origin/topic")
+            .unwrap();
+        let data = fs::read_to_string(temp.path.join("tracked.txt")).unwrap();
+        let index = git2::Repository::open(temp.path_str())
+            .unwrap()
+            .index()
+            .unwrap();
+        let indexed = index.get_path(Path::new("tracked.txt"), 0).unwrap();
+        assert_eq!(data, "uncommitted working draft\n");
+        assert_eq!(
+            repo.find_blob(indexed.id).unwrap().content(),
+            b"uncommitted staged draft\n"
+        );
+        assert!(stashes::load_stashes(&service).is_empty());
+    }
 }

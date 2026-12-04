@@ -1,7 +1,8 @@
 use std::path::Path;
 
+use super::process::spawn_git_command;
 use crate::core::WorktreeInfo;
-use crate::services::git::helpers::wrap_git2_error;
+use crate::services::git::helpers::{command_dir, process_output_detail, wrap_git2_error};
 use crate::services::{git_detect::primary_repository_path, git_error::GitError};
 
 use super::hooks::{self, PostHook};
@@ -112,6 +113,45 @@ pub(super) fn add_worktree(
     new_branch_name: Option<&str>,
     ref_to_checkout: &str,
 ) -> Result<(), GitError> {
+    let object = service
+        .repo
+        .revparse_single(ref_to_checkout)
+        .map_err(|e| wrap_git2_error(&format!("resolve ref '{ref_to_checkout}'"), e))?;
+    let commit = object
+        .peel_to_commit()
+        .map_err(|e| wrap_git2_error(&format!("peel '{ref_to_checkout}' to commit"), e))?;
+
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| GitError::Other(format!("invalid worktree path '{}'", path.display())))?;
+
+    // An offline worktree still owns its administrative files. Reclaim
+    // stale entries only for this path, respecting Git's worktree lock.
+    if let Ok(existing) = service.repo.find_worktree(name) {
+        if existing.path() == path && existing.is_prunable(None).unwrap_or(false) {
+            existing
+                .prune(None)
+                .map_err(|e| wrap_git2_error("prune stale worktree metadata", e))?;
+        } else {
+            return Err(GitError::Other(format!(
+                "worktree name '{name}' is already in use at '{}'",
+                existing.path().display(),
+            )));
+        }
+    }
+    let primary = git2::Repository::open(primary_repository_path(&service.repo)?)
+        .map_err(|e| wrap_git2_error("open primary repository", e))?;
+    let admin = primary.path().join("worktrees").join(name);
+    if admin.exists() {
+        std::fs::remove_dir(&admin).map_err(|e| {
+            GitError::Other(format!(
+                "cannot reuse worktree metadata '{}': {e}",
+                admin.display()
+            ))
+        })?;
+    }
+
     // libgit2's `repo.worktree()` calls mkdir (not mkdir -p) internally, so
     // any missing parent — common when the default dir lives under a
     // `<repo>.worktrees/` sibling that hasn't been created yet — surfaces as
@@ -147,47 +187,6 @@ pub(super) fn add_worktree(
             GitError::Other(format!(
                 "remove empty dir '{}' before worktree add: {e}",
                 path.display(),
-            ))
-        })?;
-    }
-
-    let object = service
-        .repo
-        .revparse_single(ref_to_checkout)
-        .map_err(|e| wrap_git2_error(&format!("resolve ref '{ref_to_checkout}'"), e))?;
-    let commit = object
-        .peel_to_commit()
-        .map_err(|e| wrap_git2_error(&format!("peel '{ref_to_checkout}' to commit"), e))?;
-
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| GitError::Other(format!("invalid worktree path '{}'", path.display())))?;
-
-    // A previous failed `add_worktree` may have left `.git/worktrees/<name>`
-    // behind. libgit2 refuses to reuse that slot and surfaces it as
-    // "failed to make directory '<git_dir>/worktrees/<name>': directory
-    // exists". Prune stale metadata so the new add can claim the name — but
-    // never a valid worktree: pruning one with `working_tree(true)` deletes
-    // its files on disk, so a name collision with a live worktree elsewhere
-    // must be an error, not a silent removal.
-    if let Ok(existing) = service.repo.find_worktree(name) {
-        if existing.validate().is_ok() {
-            return Err(GitError::Other(format!(
-                "worktree name '{name}' is already in use at '{}'",
-                existing.path().display(),
-            )));
-        }
-        let mut opts = git2::WorktreePruneOptions::new();
-        opts.working_tree(true).locked(true);
-        let _ = existing.prune(Some(&mut opts));
-    }
-    let stale_meta = service.repo.path().join("worktrees").join(name);
-    if stale_meta.exists() {
-        std::fs::remove_dir_all(&stale_meta).map_err(|e| {
-            GitError::Other(format!(
-                "remove stale worktree metadata '{}': {e}",
-                stale_meta.display(),
             ))
         })?;
     }
@@ -297,24 +296,34 @@ pub(super) fn remove_worktree(service: &GitService, path: &Path) -> Result<(), G
     let lock_status = wt
         .is_locked()
         .map_err(|e| wrap_git2_error(&format!("check lock status for worktree '{name}'"), e))?;
-    if matches!(lock_status, git2::WorktreeLockStatus::Locked(_)) {
+    let repo_dir = command_dir(&service.repo)?;
+    let target = canonical
+        .to_str()
+        .ok_or_else(|| GitError::Other("invalid worktree path".into()))?;
+    if let git2::WorktreeLockStatus::Locked(_) = &lock_status {
         wt.unlock()
-            .map_err(|e| wrap_git2_error(&format!("unlock worktree '{name}'"), e))?;
+            .map_err(|e| wrap_git2_error("unlock worktree", e))?;
     }
-
-    if canonical.exists() {
-        std::fs::remove_dir_all(&canonical).map_err(|e| {
-            GitError::Other(format!(
-                "remove worktree dir '{}': {e}",
-                canonical.display()
-            ))
-        })?;
+    let result = spawn_git_command(
+        &repo_dir,
+        &["worktree", "remove", "--", target],
+        "remove worktree",
+    )
+    .and_then(|output| {
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(GitError::Other(process_output_detail(&output)))
+        }
+    });
+    if let Err(error) = result {
+        if let git2::WorktreeLockStatus::Locked(reason) = lock_status {
+            wt.lock(reason.as_deref()).map_err(|e| {
+                GitError::Other(format!("{error}; could not restore worktree lock: {e}"))
+            })?;
+        }
+        return Err(error);
     }
-
-    let mut prune_opts = git2::WorktreePruneOptions::new();
-    prune_opts.valid(true);
-    wt.prune(Some(&mut prune_opts))
-        .map_err(|e| wrap_git2_error(&format!("prune worktree '{name}'"), e))?;
 
     Ok(())
 }
@@ -767,5 +776,52 @@ mod tests {
         );
         assert!(temp.path.exists(), "primary workdir must still exist");
         assert!(wt_path.exists(), "secondary workdir must still exist");
+    }
+    #[test]
+    fn adding_worktree_preserves_offline_locked_peer() {
+        let (temp, repo) = init_test_repo("audit_locked_offline");
+        let main = repo.head().unwrap().shorthand().unwrap().to_owned();
+        let service = GitService::open(temp.path_str()).unwrap();
+        let loc = tempfile::tempdir().unwrap();
+        let first = loc.path().join("mount").join("topic");
+        let second = loc.path().join("elsewhere").join("topic");
+        let offline = loc.path().join("offline");
+        service.add_worktree(&first, Some("first"), &main).unwrap();
+        let old = repo.find_worktree("topic").unwrap();
+        old.lock(Some("removable device")).unwrap();
+        std::fs::rename(first.parent().unwrap(), &offline).unwrap();
+        let status = service.add_worktree(&second, Some("second"), &main);
+        assert!(status.is_err());
+        std::fs::rename(&offline, first.parent().unwrap()).unwrap();
+        let restored = git2::Repository::open(&first).unwrap();
+        assert_eq!(restored.head().unwrap().shorthand(), Some("first"));
+        assert!(matches!(
+            old.is_locked().unwrap(),
+            git2::WorktreeLockStatus::Locked(_)
+        ));
+    }
+
+    #[test]
+    fn dirty_worktree_removal_preserves_untracked_and_tracked_files() {
+        let (temp, repo) = init_test_repo("audit_remove_dirty");
+        let name = repo.head().unwrap().shorthand().unwrap().to_owned();
+        let service = GitService::open(temp.path_str()).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let wt = other.path().join("topic");
+        service.add_worktree(&wt, Some("topic"), &name).unwrap();
+        crate::services::test_support::write_file(&wt, "tracked.txt", "unsaved tracked\n");
+        crate::services::test_support::write_file(&wt, "draft", "unsaved draft\n");
+        let original = repo.find_worktree("topic").unwrap();
+        original.lock(Some("keep drive")).unwrap();
+        assert!(service.remove_worktree(&wt).is_err());
+        assert_eq!(std::fs::read(wt.join("draft")).unwrap(), b"unsaved draft\n");
+        assert_eq!(
+            std::fs::read(wt.join("tracked.txt")).unwrap(),
+            b"unsaved tracked\n"
+        );
+        assert_eq!(
+            original.is_locked().unwrap(),
+            git2::WorktreeLockStatus::Locked(Some("keep drive".into()))
+        );
     }
 }

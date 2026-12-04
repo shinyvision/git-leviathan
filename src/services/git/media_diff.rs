@@ -76,14 +76,15 @@ pub(super) fn load_dirty_media_sources(
 ) -> Result<MediaDiffSources, GitError> {
     let repo = &service.repo;
     let limit = size_limit(kind);
+    let old_path = super::working_tree::dirty_diff_old_path(repo, file_path, is_staged)?;
     let (old, new) = if is_staged {
         (
-            source_from_head(repo, file_path, limit),
+            source_from_head(repo, &old_path, limit),
             source_from_index(repo, file_path, limit),
         )
     } else {
         (
-            source_from_index(repo, file_path, limit),
+            source_from_index(repo, &old_path, limit),
             source_from_workdir(repo, file_path, limit),
         )
     };

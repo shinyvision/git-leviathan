@@ -140,10 +140,14 @@ pub(super) fn load_working_tree_diff(
     is_staged: bool,
 ) -> Result<WorkingTreeDiffResult, GitError> {
     let repo = &service.repo;
+    let old_path = super::working_tree::dirty_diff_old_path(repo, file_path, is_staged)?;
     let mut opts = git2::DiffOptions::new();
     opts.pathspec(file_path).disable_pathspec_match(true);
 
-    let diff = if is_staged {
+    if old_path != file_path {
+        opts.pathspec(&old_path);
+    }
+    let mut diff = if is_staged {
         let head_tree = repo
             .head()
             .ok()
@@ -159,14 +163,22 @@ pub(super) fn load_working_tree_diff(
             .map_err(|e| wrap_git2_error("create working tree diff", e))?
     };
 
+    if old_path != file_path {
+        diff.find_similar(Some(
+            git2::DiffFindOptions::new()
+                .renames(true)
+                .for_untracked(true),
+        ))
+        .map_err(|e| wrap_git2_error("match renamed file", e))?;
+    }
     let mut result = process_git_diff(
         diff,
         file_path,
         || {
             if is_staged {
-                content_from_head(repo, file_path)
+                content_from_head(repo, &old_path)
             } else {
-                content_from_index(repo, file_path)
+                content_from_index(repo, &old_path)
             }
         },
         || {
@@ -177,7 +189,19 @@ pub(super) fn load_working_tree_diff(
             }
         },
     )?;
-    result.dirty_signature = Some(compute_dirty_signature(repo, file_path, is_staged));
+    if old_path != file_path {
+        result.lines.insert(
+            0,
+            WorkingTreeDiffLine {
+                line_type: DiffLineType::FileHeader,
+                content: format!("Renamed from {old_path}"),
+                old_lineno: None,
+                new_lineno: None,
+                segments: vec![],
+            },
+        );
+    }
+    result.dirty_signature = Some(signature_for_paths(repo, &old_path, file_path, is_staged));
     Ok(result)
 }
 
@@ -186,14 +210,32 @@ pub(super) fn compute_dirty_signature(
     file_path: &str,
     is_staged: bool,
 ) -> DirtyDiffSignature {
+    let old_path = super::working_tree::dirty_diff_old_path(repo, file_path, is_staged)
+        .unwrap_or_else(|_| file_path.to_owned());
+    signature_for_paths(repo, &old_path, file_path, is_staged)
+}
+
+fn signature_for_paths(
+    repo: &git2::Repository,
+    old_path: &str,
+    file_path: &str,
+    is_staged: bool,
+) -> DirtyDiffSignature {
+    let left_key = |id: git2::Oid| {
+        if old_path == file_path {
+            id.to_string()
+        } else {
+            format!("{old_path}:{id}")
+        }
+    };
     if is_staged {
         let head = repo
             .head()
             .ok()
             .and_then(|h| h.peel_to_commit().ok())
             .and_then(|c| c.tree().ok())
-            .and_then(|t| t.get_path(Path::new(file_path)).ok())
-            .map(|e| e.id().to_string());
+            .and_then(|t| t.get_path(Path::new(old_path)).ok())
+            .map(|e| left_key(e.id()));
         let index = repo
             .index()
             .ok()
@@ -207,8 +249,8 @@ pub(super) fn compute_dirty_signature(
         let index = repo
             .index()
             .ok()
-            .and_then(|i| i.get_path(Path::new(file_path), 0))
-            .map(|e| e.id.to_string());
+            .and_then(|i| i.get_path(Path::new(old_path), 0))
+            .map(|e| left_key(e.id));
         let workdir = repo
             .workdir()
             .map(|wd| wd.join(file_path))

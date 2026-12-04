@@ -141,7 +141,7 @@ pub(super) fn stage_file(service: &mut GitService, path: &str) -> Result<(), Git
 }
 
 pub(super) fn stage_files(service: &GitService, paths: &[String]) -> Result<(), GitError> {
-    let paths = expand_rename_sources(service, paths.to_vec(), StatusShow::Workdir)?;
+    let paths = expand_rename_sources(&service.repo, paths.to_vec(), StatusShow::Workdir)?;
     update_index_paths(service, &["add", "--all"], &paths)
 }
 
@@ -188,7 +188,7 @@ pub(super) fn unstage_file(service: &mut GitService, path: &str) -> Result<(), G
 }
 
 pub(super) fn unstage_files(service: &GitService, paths: &[String]) -> Result<(), GitError> {
-    let paths = expand_rename_sources(service, paths.to_vec(), StatusShow::Index)?;
+    let paths = expand_rename_sources(&service.repo, paths.to_vec(), StatusShow::Index)?;
     update_index_paths(service, &["reset", "--quiet"], &paths)
 }
 
@@ -241,8 +241,8 @@ pub(super) fn discard_file(service: &mut GitService, path: &str) -> Result<(), G
         return Err(GitError::Other("file path cannot be empty".to_string()));
     }
 
-    let paths = expand_rename_sources(service, vec![path.to_string()], StatusShow::Workdir)?;
-    let paths = expand_rename_sources(service, paths, StatusShow::Index)?;
+    let paths = expand_rename_sources(&service.repo, vec![path.to_string()], StatusShow::Workdir)?;
+    let paths = expand_rename_sources(&service.repo, paths, StatusShow::Index)?;
     let head = head_object(service)?;
     update_index_paths(service, &["reset", "--quiet"], &paths)?;
 
@@ -330,8 +330,37 @@ pub(super) fn mark_all_conflicts_resolved(service: &mut GitService) -> Result<()
     update_index_paths(service, &["add", "--all"], &paths)
 }
 
+pub(super) fn dirty_diff_old_path(
+    repo: &git2::Repository,
+    path: &str,
+    staged: bool,
+) -> Result<String, GitError> {
+    let source_exists = if staged {
+        repo.head()
+            .ok()
+            .and_then(|h| h.peel_to_tree().ok())
+            .is_some_and(|tree| tree.get_path(Path::new(path)).is_ok())
+    } else {
+        repo.index()
+            .is_ok_and(|idx| idx.get_path(Path::new(path), 0).is_some())
+    };
+    if source_exists {
+        return Ok(path.to_owned());
+    }
+    let side = if staged {
+        StatusShow::Index
+    } else {
+        StatusShow::Workdir
+    };
+    let paths = expand_rename_sources(repo, vec![path.to_owned()], side)?;
+    Ok(paths
+        .into_iter()
+        .last()
+        .expect("destination is always present"))
+}
+
 fn expand_rename_sources(
-    service: &GitService,
+    repo: &git2::Repository,
     mut paths: Vec<String>,
     side: StatusShow,
 ) -> Result<Vec<String>, GitError> {
@@ -345,8 +374,7 @@ fn expand_rename_sources(
         .recurse_untracked_dirs(true)
         .renames_head_to_index(true)
         .renames_index_to_workdir(true);
-    let statuses = service
-        .repo
+    let statuses = repo
         .statuses(Some(&mut options))
         .map_err(|e| wrap_git2_error("inspect renames", e))?;
     for entry in statuses.iter() {
@@ -384,14 +412,13 @@ fn head_object(service: &GitService) -> Result<Option<git2::Object<'_>>, GitErro
 }
 
 fn staged_change_kind(status: Status) -> Option<ChangeKind> {
-    if status.is_index_new() {
+    if status.is_index_renamed() {
+        Some(ChangeKind::Renamed)
+    } else if status.is_index_new() {
         Some(ChangeKind::Added)
     } else if status.is_index_deleted() {
         Some(ChangeKind::Deleted)
-    } else if status.is_index_modified()
-        || status.is_index_renamed()
-        || status.is_index_typechange()
-    {
+    } else if status.is_index_modified() || status.is_index_typechange() {
         Some(ChangeKind::Modified)
     } else {
         None
@@ -399,15 +426,13 @@ fn staged_change_kind(status: Status) -> Option<ChangeKind> {
 }
 
 fn unstaged_change_kind(status: Status) -> Option<ChangeKind> {
-    if status.is_wt_new() {
+    if status.is_wt_renamed() {
+        Some(ChangeKind::Renamed)
+    } else if status.is_wt_new() {
         Some(ChangeKind::Added)
     } else if status.is_wt_deleted() {
         Some(ChangeKind::Deleted)
-    } else if status.is_wt_modified()
-        || status.is_wt_renamed()
-        || status.is_wt_typechange()
-        || status.is_conflicted()
-    {
+    } else if status.is_wt_modified() || status.is_wt_typechange() || status.is_conflicted() {
         Some(ChangeKind::Modified)
     } else {
         None
@@ -476,6 +501,27 @@ mod tests {
         assert_eq!(changes.staged_files[0].path, "middle.txt");
         assert_eq!(changes.unstaged_files.len(), 1);
         assert_eq!(changes.unstaged_files[0].path, "final.txt");
+        for (path, staged, old, kind) in [
+            (
+                "middle.txt",
+                true,
+                "tracked.txt",
+                &changes.staged_files[0].kind,
+            ),
+            (
+                "final.txt",
+                false,
+                "middle.txt",
+                &changes.unstaged_files[0].kind,
+            ),
+        ] {
+            assert_eq!(kind, &ChangeKind::Renamed);
+            let diff = service.load_working_tree_diff(path, staged).unwrap();
+            assert_eq!(diff.old_file_content.as_deref(), Some("base\n"));
+            assert_eq!(diff.new_file_content, diff.old_file_content);
+            assert_eq!(diff.lines.len(), 1);
+            assert_eq!(diff.lines[0].content, format!("Renamed from {old}"));
+        }
         stage_file(&mut service, "final.txt").unwrap();
         let index = git2::Repository::open(repo.path())
             .unwrap()

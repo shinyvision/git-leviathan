@@ -704,6 +704,7 @@ fn build_changed_files(lua: &Lua, files: &[crate::core::ChangedFile]) -> mlua::R
 fn change_kind_str(kind: &crate::core::ChangeKind) -> &'static str {
     match kind {
         crate::core::ChangeKind::Added => "added",
+        crate::core::ChangeKind::Renamed => "renamed",
         crate::core::ChangeKind::Modified => "modified",
         crate::core::ChangeKind::Deleted => "deleted",
     }

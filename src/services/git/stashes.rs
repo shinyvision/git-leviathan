@@ -1,6 +1,6 @@
 use crate::services::{git_error::GitError, StashSnapshot};
 
-use super::helpers::command_dir;
+use super::helpers::{command_dir, index_has_conflicts, process_output_detail, wrap_git2_error};
 use super::process::spawn_git_command;
 use super::GitService;
 
@@ -51,50 +51,13 @@ pub(super) enum StashApplyStatus {
     Conflicted,
 }
 
-/// Resolve the current `stash@{N}` index of the stash whose commit is `hash`,
-/// reading the live reflog. Stash indices shift as entries are pushed/popped
-/// (e.g. by auto-stash during checkout/squash), so an index captured in an
-/// older snapshot can point at the wrong stash — always re-resolve by the
-/// stable commit hash right before operating.
-fn resolve_stash_index_by_hash(service: &GitService, hash: &str) -> Option<usize> {
-    let reflog = service.repo.reflog("refs/stash").ok()?;
+const STASH_REF: &str = "refs/stash";
+
+fn stash_index(reflog: &git2::Reflog, hash: &str) -> Result<usize, GitError> {
     reflog
         .iter()
-        .enumerate()
-        .find(|(_, entry)| entry.id_new().to_string() == hash)
-        .map(|(idx, _)| idx)
-}
-
-fn run_stash_subcommand(
-    service: &GitService,
-    subcmd: &str,
-    hash: &str,
-) -> Result<StashApplyStatus, GitError> {
-    let index = resolve_stash_index_by_hash(service, hash).ok_or_else(|| {
-        GitError::Other(format!(
-            "stash {hash} no longer exists (it may have been applied or dropped)"
-        ))
-    })?;
-    let repo_dir = command_dir(&service.repo)?;
-    let stash_ref = format!("stash@{{{}}}", index);
-    let op = format!("stash {subcmd}");
-    let output = spawn_git_command(&repo_dir, &["stash", subcmd, &stash_ref], &op)?;
-
-    if output.status.success() {
-        Ok(StashApplyStatus::Applied)
-    } else {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if stdout.contains("CONFLICT") || stderr.contains("CONFLICT") {
-            return Ok(StashApplyStatus::Conflicted);
-        }
-        let stderr = stderr.trim().to_string();
-        Err(GitError::Other(if stderr.is_empty() {
-            format!("git stash {} failed", subcmd)
-        } else {
-            stderr
-        }))
-    }
+        .position(|entry| entry.id_new().to_string() == hash)
+        .ok_or_else(|| GitError::StashFailed(format!("stash {hash} no longer exists")))
 }
 
 pub(super) fn create_stash(service: &GitService, message: Option<&str>) -> Result<(), GitError> {
@@ -120,15 +83,62 @@ pub(super) fn create_stash(service: &GitService, message: Option<&str>) -> Resul
 }
 
 pub(super) fn apply_stash(service: &GitService, hash: &str) -> Result<StashApplyStatus, GitError> {
-    run_stash_subcommand(service, "apply", hash)
+    let reflog = service
+        .repo
+        .reflog(STASH_REF)
+        .map_err(|e| wrap_git2_error("read stash list", e))?;
+    stash_index(&reflog, hash)?;
+    let dir = command_dir(&service.repo)?;
+    let output = spawn_git_command(&dir, &["stash", "apply", hash], "stash apply")?;
+    if output.status.success() {
+        Ok(StashApplyStatus::Applied)
+    } else if index_has_conflicts(&service.repo) {
+        Ok(StashApplyStatus::Conflicted)
+    } else {
+        Err(GitError::StashFailed(process_output_detail(&output)))
+    }
 }
 
 pub(super) fn pop_stash(service: &GitService, hash: &str) -> Result<StashApplyStatus, GitError> {
-    run_stash_subcommand(service, "pop", hash)
+    let outcome = apply_stash(service, hash)?;
+    if matches!(outcome, StashApplyStatus::Applied) {
+        drop_stash(service, hash).map_err(|e| {
+            GitError::StashFailed(format!(
+                "changes from {hash} were applied, but removing the stash entry failed: {e}"
+            ))
+        })?;
+    }
+    Ok(outcome)
 }
 
 pub(super) fn drop_stash(service: &GitService, hash: &str) -> Result<(), GitError> {
-    run_stash_subcommand(service, "drop", hash).map(|_| ())
+    // All worktrees share the stash stack. Resolve its index while holding
+    // the same ref lock that Git needs to push or remove another entry.
+    let mut tx = service
+        .repo
+        .transaction()
+        .map_err(|e| wrap_git2_error("start stash update", e))?;
+    tx.lock_ref(STASH_REF)
+        .map_err(|e| wrap_git2_error("lock stash list", e))?;
+    let mut log = service
+        .repo
+        .reflog(STASH_REF)
+        .map_err(|e| wrap_git2_error("read stash list", e))?;
+    let index = stash_index(&log, hash)?;
+    log.remove(index, true)
+        .map_err(|e| wrap_git2_error("remove stash entry", e))?;
+    let tip = log.get(0).map(|entry| entry.id_new());
+    tx.set_reflog(STASH_REF, log)
+        .map_err(|e| wrap_git2_error("update stash log", e))?;
+    if index == 0 {
+        match tip {
+            Some(oid) => tx.set_target(STASH_REF, oid, None, "drop stash"),
+            None => tx.remove(STASH_REF),
+        }
+        .map_err(|e| wrap_git2_error("update stash tip", e))?;
+    }
+    tx.commit()
+        .map_err(|e| wrap_git2_error("save stash list", e))
 }
 
 #[cfg(test)]
@@ -190,6 +200,48 @@ mod tests {
             after.iter().any(|s| s.message.contains("stash C")),
             "stash C must survive"
         );
+    }
+
+    #[test]
+    fn concurrent_stash_writer_preserves_the_stack_then_pop_removes_only_the_selection() {
+        let (temp, repo) = init_test_repo("stash_concurrency");
+        write_file(&temp.path, "tracked.txt", "base");
+        commit_all(&repo, "base");
+        let service = GitService::open(temp.path_str()).unwrap();
+        write_file(&temp.path, "tracked.txt", "first");
+        create_stash(&service, Some("first")).unwrap();
+        write_file(&temp.path, "tracked.txt", "second");
+        create_stash(&service, Some("second")).unwrap();
+        let before = load_stashes(&service);
+        let selected = &before[0].hash;
+        let older = &before[1].hash;
+        let mut writer = repo.transaction().unwrap();
+        writer.lock_ref(STASH_REF).unwrap();
+        assert!(drop_stash(&service, selected).is_err());
+        assert_eq!(
+            repo.refname_to_id(STASH_REF).unwrap().to_string(),
+            *selected
+        );
+        assert_eq!(load_stashes(&service).len(), 2);
+        drop(writer);
+        assert!(matches!(
+            pop_stash(&service, selected).unwrap(),
+            StashApplyStatus::Applied
+        ));
+        assert_eq!(
+            std::fs::read(temp.path.join("tracked.txt")).unwrap(),
+            b"second"
+        );
+        assert_eq!(repo.refname_to_id(STASH_REF).unwrap().to_string(), *older);
+        let remaining = load_stashes(&service);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].hash, *older);
+        drop_stash(&service, older).unwrap();
+        assert_eq!(
+            repo.refname_to_id(STASH_REF).unwrap_err().code(),
+            git2::ErrorCode::NotFound
+        );
+        assert!(load_stashes(&service).is_empty());
     }
 
     #[test]

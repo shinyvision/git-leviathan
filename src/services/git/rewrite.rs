@@ -57,6 +57,7 @@ impl<'a> BranchRewrite<'a> {
         mut rewritten: Vec<(Oid, Oid)>,
         operation: &str,
     ) -> Result<(), GitError> {
+        let oldest = rewritten.first().map(|pair| pair.0).unwrap_or(old);
         let mut replacements = HashMap::from([(old, new)]);
         if old != self.tip {
             let mut walk = self
@@ -95,6 +96,16 @@ impl<'a> BranchRewrite<'a> {
             }
         }
         let new_tip = replacements[&self.tip];
+        // A merged side branch may fork halfway through a squash range.
+        // Removing its fork point would change what the side commits do.
+        if oldest != old
+            && self
+                .repo
+                .graph_descendant_of(new_tip, oldest)
+                .map_err(|e| wrap_git2_error("check squash merge ancestry", e))?
+        {
+            return Err(GitError::Other("cannot squash across the fork point of a merged branch; select a range on one side of the fork".into()));
+        }
         let mut tx = self
             .repo
             .transaction()
@@ -267,5 +278,37 @@ mod tests {
             before.unwrap()
         );
         assert_eq!(std::fs::read(temp.path.join("c")).unwrap(), b"later");
+    }
+    #[test]
+    fn squash_preserves_the_fork_point_of_a_merged_topic() {
+        let (temp, repo) = init_test_repo("audit_squash_reach");
+        configure_test_signature(&repo);
+        let main = repo.head().unwrap().shorthand().unwrap().to_owned();
+        write_file(&temp.path, "a", "a");
+        let a = commit_all(&repo, "A to squash");
+        create_branch(&repo, "side");
+        write_file(&temp.path, "b", "b");
+        let b = commit_all(&repo, "B to squash");
+        checkout_branch_for_setup(&repo, "side");
+        write_file(&temp.path, "side", "side");
+        commit_all(&repo, "side off A");
+        checkout_branch_for_setup(&repo, &main);
+        let merge = std::process::Command::new("git")
+            .current_dir(&temp.path)
+            .args(["merge", "--no-ff", "--no-edit", "side"])
+            .output()
+            .unwrap();
+        assert!(
+            merge.status.success(),
+            "{}",
+            String::from_utf8_lossy(&merge.stderr)
+        );
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let before = repo.head().unwrap().target();
+        let err = service
+            .squash_commits(vec![b.to_string(), a.to_string()])
+            .unwrap_err();
+        assert!(err.to_string().contains("fork point"));
+        assert_eq!(repo.head().unwrap().target(), before);
     }
 }
