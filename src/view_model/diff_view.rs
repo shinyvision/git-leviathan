@@ -1,4 +1,4 @@
-use crate::core::ChangedFile;
+use crate::core::{ChangeKind, ChangedFile};
 
 /// Per-commit diff-loaded state, carried alongside `Commit` in
 /// `RepositoryData`. Populated by `load_commit_diff` for committed rows; for
@@ -12,6 +12,7 @@ pub struct CommitDiffState {
     /// merge tree, which would otherwise loop forever showing "Loading files…".
     pub diff_loaded: bool,
     pub modified_count: u32,
+    pub renamed_count: u32,
     pub added_count: u32,
     pub deleted_count: u32,
     pub files: Vec<ChangedFile>,
@@ -22,18 +23,20 @@ impl CommitDiffState {
         Self::default()
     }
 
-    pub fn from_dirty(
-        files: Vec<ChangedFile>,
-        modified_count: u32,
-        added_count: u32,
-        deleted_count: u32,
-    ) -> Self {
-        Self {
+    pub fn from_dirty(files: Vec<ChangedFile>) -> Self {
+        let mut state = Self {
             diff_loaded: true,
-            modified_count,
-            added_count,
-            deleted_count,
             files,
+            ..Self::default()
+        };
+        for file in &state.files {
+            match file.kind {
+                ChangeKind::Added => state.added_count += 1,
+                ChangeKind::Deleted => state.deleted_count += 1,
+                ChangeKind::Modified => state.modified_count += 1,
+                ChangeKind::Renamed => state.renamed_count += 1,
+            }
         }
+        state
     }
 }

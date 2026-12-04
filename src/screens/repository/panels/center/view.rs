@@ -414,16 +414,22 @@ fn dirty_message_row<'a>(
 
     let mut items: Vec<Element<Message>> = vec![wip_badge.into()];
 
-    if modified_count > 0 {
-        items.push(assets::icon(assets::PENCIL, 11.0, theme::ACCENT_ORANGE));
-        items.push(
-            text(modified_count.to_string())
-                .size(theme::FONT_SM)
-                .style(|_: &Theme| text::Style {
-                    color: Some(theme::TEXT_PRIMARY),
-                })
-                .into(),
-        );
+    let renamed_count = diff_state.map(|d| d.renamed_count).unwrap_or(0);
+    for (count, icon) in [
+        (modified_count, assets::PENCIL),
+        (renamed_count, assets::SWIPE),
+    ] {
+        if count > 0 {
+            items.push(assets::icon(icon, 11.0, theme::ACCENT_ORANGE));
+            items.push(
+                text(count.to_string())
+                    .size(theme::FONT_SM)
+                    .style(|_: &Theme| text::Style {
+                        color: Some(theme::TEXT_PRIMARY),
+                    })
+                    .into(),
+            );
+        }
     }
 
     if added_count > 0 {

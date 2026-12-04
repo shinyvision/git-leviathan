@@ -559,16 +559,6 @@ fn project_dirty_commit(snapshot: DirtySnapshot) -> (Commit, CommitDiffState) {
         .chain(staged_files.iter())
         .cloned()
         .collect();
-    let added_count = files
-        .iter()
-        .filter(|file| file.kind == crate::core::ChangeKind::Added)
-        .count() as u32;
-    let deleted_count = files
-        .iter()
-        .filter(|file| file.kind == crate::core::ChangeKind::Deleted)
-        .count() as u32;
-    let modified_count = files.len() as u32 - added_count - deleted_count;
-
     let commit = Commit {
         kind: CommitKind::Dirty,
         hash: String::new(),
@@ -585,7 +575,7 @@ fn project_dirty_commit(snapshot: DirtySnapshot) -> (Commit, CommitDiffState) {
     // Dirty commits get their file list from the working-tree snapshot
     // itself, not from `load_commit_diff`, so the "diff" is already
     // resolved at projection time.
-    let diff = CommitDiffState::from_dirty(files, modified_count, added_count, deleted_count);
+    let diff = CommitDiffState::from_dirty(files);
     (commit, diff)
 }
 
