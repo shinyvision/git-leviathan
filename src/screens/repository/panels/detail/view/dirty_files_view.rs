@@ -18,7 +18,7 @@ use crate::{
         panel_messages::{DetailAction, DetailFileListKind},
         RepositoryMessage,
     },
-    services::git::RebaseAction,
+    services::git::SequencerAction,
     style, theme,
     widgets::shared::{h_divider, horizontal_space, v_divider},
 };
@@ -288,17 +288,11 @@ fn dirty_hash_bar<'a>(
     if commit.operation != WorkingTreeOperation::None {
         row![
             text(summary).size(theme::FONT_SM).style(style::dim_text),
-            text(if commit.operation == WorkingTreeOperation::Rebase {
-                " · "
-            } else {
-                " on "
-            })
-            .size(theme::FONT_SM)
-            .style(style::dim_text),
-            text(if commit.operation == WorkingTreeOperation::Rebase {
-                "rebase in progress"
-            } else {
-                current_branch
+            text(match commit.operation {
+                WorkingTreeOperation::Rebase => "rebase in progress",
+                WorkingTreeOperation::CherryPick => "cherry-pick in progress",
+                WorkingTreeOperation::Revert => "revert in progress",
+                _ => current_branch,
             })
             .size(theme::FONT_SM)
             .style(|_: &iced::Theme| text::Style {
@@ -488,7 +482,7 @@ fn dirty_commit_form<'a>(
     operation_label: Option<&'static str>,
 ) -> Element<'a, Message> {
     let resolved = commit.conflicted_files.is_empty();
-    if commit.operation == WorkingTreeOperation::Rebase {
+    if commit.operation.sequencer_command().is_some() {
         return container(commit_action_row(
             resolved,
             commit.operation,
@@ -571,7 +565,7 @@ fn commit_action_row<'a>(
     busy: DirtyActionBusy,
     operation_label: Option<&'static str>,
 ) -> Element<'a, Message> {
-    let action_busy = if operation == WorkingTreeOperation::Rebase {
+    let action_busy = if operation.sequencer_command().is_some() {
         busy.general
     } else {
         busy.fast
@@ -579,7 +573,15 @@ fn commit_action_row<'a>(
     let (label, action) = match operation {
         WorkingTreeOperation::Rebase => (
             "Continue Rebase",
-            DetailAction::ResumeRebase(RebaseAction::Continue),
+            DetailAction::ResumeSequencer(operation, SequencerAction::Continue),
+        ),
+        WorkingTreeOperation::CherryPick => (
+            "Continue Cherry-pick",
+            DetailAction::ResumeSequencer(operation, SequencerAction::Continue),
+        ),
+        WorkingTreeOperation::Revert => (
+            "Continue Revert",
+            DetailAction::ResumeSequencer(operation, SequencerAction::Continue),
         ),
         WorkingTreeOperation::Merge => ("Commit Merge", DetailAction::CommitConfirmed),
         WorkingTreeOperation::None => ("Commit Staged Changes", DetailAction::CommitConfirmed),
@@ -601,20 +603,26 @@ fn commit_action_row<'a>(
         row![action_button(label, action, enabled).style(green_button_style(enabled))];
     let enabled = !busy.general;
     match operation {
-        WorkingTreeOperation::Rebase => {
+        WorkingTreeOperation::Rebase
+        | WorkingTreeOperation::CherryPick
+        | WorkingTreeOperation::Revert => {
             buttons = buttons
                 .push(
                     action_button(
                         "Skip Commit",
-                        DetailAction::ResumeRebase(RebaseAction::Skip),
+                        DetailAction::ResumeSequencer(operation, SequencerAction::Skip),
                         enabled,
                     )
                     .style(super::styles::resolve_button_style(enabled)),
                 )
                 .push(
                     action_button(
-                        "Abort Rebase",
-                        DetailAction::ResumeRebase(RebaseAction::Abort),
+                        match operation {
+                            WorkingTreeOperation::CherryPick => "Abort Cherry-pick",
+                            WorkingTreeOperation::Revert => "Abort Revert",
+                            _ => "Abort Rebase",
+                        },
+                        DetailAction::ResumeSequencer(operation, SequencerAction::Abort),
                         enabled,
                     )
                     .style(red_button_style(enabled)),

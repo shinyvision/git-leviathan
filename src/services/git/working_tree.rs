@@ -52,19 +52,26 @@ pub(super) fn load_dirty_snapshot(service: &GitService) -> Option<DirtySnapshot>
     staged_files.sort_by(|left, right| left.path.cmp(&right.path));
     unstaged_files.sort_by(|left, right| left.path.cmp(&right.path));
 
-    let operation = match service.repo.state() {
-        RepositoryState::Merge => WorkingTreeOperation::Merge,
-        state if rebase::in_progress(state) => WorkingTreeOperation::Rebase,
-        _ => WorkingTreeOperation::None,
-    };
     let snapshot = DirtySnapshot {
-        operation,
+        operation: operation_for_state(service.repo.state()),
         conflicted_files,
         staged_files,
         unstaged_files,
         parent_hashes: dirty_parent_hashes(service),
     };
     snapshot.needs_working_tree_row().then_some(snapshot)
+}
+
+pub(super) fn operation_for_state(state: RepositoryState) -> WorkingTreeOperation {
+    match state {
+        RepositoryState::Merge => WorkingTreeOperation::Merge,
+        RepositoryState::CherryPick | RepositoryState::CherryPickSequence => {
+            WorkingTreeOperation::CherryPick
+        }
+        RepositoryState::Revert | RepositoryState::RevertSequence => WorkingTreeOperation::Revert,
+        state if rebase::in_progress(state) => WorkingTreeOperation::Rebase,
+        _ => WorkingTreeOperation::None,
+    }
 }
 
 fn dirty_parent_hashes(service: &GitService) -> Vec<String> {
@@ -243,6 +250,17 @@ pub(super) fn discard_file(service: &mut GitService, path: &str) -> Result<(), G
 
     let paths = expand_rename_sources(&service.repo, vec![path.to_string()], StatusShow::Workdir)?;
     let paths = expand_rename_sources(&service.repo, paths, StatusShow::Index)?;
+    if let Some(workdir) = service.repo.workdir() {
+        for source in paths.iter().filter(|source| source.as_str() != path) {
+            match workdir.join(source).symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => return Err(GitError::Other(format!(
+                    "move '{source}' before discarding this rename; it contains a separate working-tree entry"
+                ))),
+                Err(e) => return Err(GitError::Other(format!("inspect '{source}': {e}"))),
+            }
+        }
+    }
     let head = head_object(service)?;
     update_index_paths(service, &["reset", "--quiet"], &paths)?;
 
@@ -276,16 +294,14 @@ pub(super) fn discard_file(service: &mut GitService, path: &str) -> Result<(), G
 
 pub(super) fn discard_all_dirty_changes(service: &mut GitService) -> Result<(), GitError> {
     let repo_dir = command_dir(&service.repo)?;
-    if let Some(head) = head_object(service)? {
-        service
-            .repo
-            .reset(&head, git2::ResetType::Hard, None)
-            .map_err(|e| wrap_git2_error("discard changes", e))?;
+    let args: &[&str] = if head_object(service)?.is_some() {
+        &["reset", "--hard", "HEAD"]
     } else {
-        let output = spawn_git_command(&repo_dir, &["read-tree", "--empty"], "clear unborn index")?;
-        if !output.status.success() {
-            return Err(GitError::Other(process_output_detail(&output)));
-        }
+        &["read-tree", "--empty"]
+    };
+    let output = spawn_git_command(&repo_dir, args, "discard changes")?;
+    if !output.status.success() {
+        return Err(GitError::Other(process_output_detail(&output)));
     }
     // Ask Git which paths are still untracked after restoring the index.
     // It also knows how to preserve ignored files and nested repositories.
@@ -529,6 +545,52 @@ mod tests {
             .unwrap();
         assert_eq!(index.len(), 1);
         assert!(index.get_path(Path::new("final.txt"), 0).is_some());
+    }
+
+    #[test]
+    fn discard_of_a_rename_preserves_a_recreated_source() {
+        let (temp, _) = init_test_repo("discard_rename_source");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        std::fs::rename(temp.path.join("tracked.txt"), temp.path.join("new.txt")).unwrap();
+        stage_file(&mut service, "new.txt").unwrap();
+        write_file(&temp.path, "tracked.txt", "separate draft");
+        assert!(discard_file(&mut service, "new.txt").is_err());
+        assert_eq!(
+            std::fs::read(temp.path.join("tracked.txt")).unwrap(),
+            b"separate draft"
+        );
+        assert_eq!(std::fs::read(temp.path.join("new.txt")).unwrap(), b"base\n");
+        assert_eq!(
+            load_dirty_snapshot(&service).unwrap().staged_files[0].kind,
+            ChangeKind::Renamed
+        );
+    }
+
+    #[test]
+    fn discard_all_restores_git_checkout_encoding() {
+        let (temp, repo) = init_test_repo("discard_encoded");
+        crate::services::test_support::configure_test_signature(&repo);
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        write_file(
+            &temp.path,
+            ".gitattributes",
+            "*.utf16 text working-tree-encoding=UTF-16\n",
+        );
+        let path = temp.path.join("draft.utf16");
+        let utf16 = |s: &str| {
+            [0xfeff]
+                .into_iter()
+                .chain(s.encode_utf16())
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let original = utf16("original\n");
+        std::fs::write(&path, &original).unwrap();
+        service.stage_all_dirty_changes().unwrap();
+        service.commit_dirty_changes("encoded file", "").unwrap();
+        std::fs::write(&path, utf16("updated\n")).unwrap();
+        discard_all_dirty_changes(&mut service).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), original);
     }
 
     #[test]

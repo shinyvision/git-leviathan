@@ -58,6 +58,7 @@ fn revert_and_commit(
     let revert = spawn_git_command(repo_dir, &["revert", "--no-commit", commit_hash], "revert")?;
     if !revert.status.success() {
         if index_has_conflicts(&service.repo) {
+            super::sequencer::remember_stash(service, "revert", created_stash);
             return Ok(RevertStatus::RevertConflicted);
         }
         restore_stash_after_failed_revert(service, repo_dir, created_stash);
@@ -99,6 +100,11 @@ fn revert_in_place(
     }
 
     if index_has_conflicts(&service.repo) || output_mentions_conflict(&output) {
+        super::sequencer::remember(
+            service,
+            "revert",
+            super::sequencer::PausedAction::KeepStaged,
+        )?;
         return Ok(RevertStatus::RevertConflicted);
     }
 
@@ -215,6 +221,48 @@ mod tests {
         assert!(index.has_conflicts());
         let conflicted = fs::read_to_string(temp.path.join("tracked.txt")).unwrap();
         assert!(conflicted.contains("<<<<<<<"));
+        let before = repo.head().unwrap().target();
+        let data = service.load_conflict_resolution("tracked.txt").unwrap();
+        service
+            .save_conflict_resolution("tracked.txt", "resolved\n", data.source_hash)
+            .unwrap();
+        service
+            .resume_sequencer(
+                crate::core::WorkingTreeOperation::Revert,
+                super::super::SequencerAction::Continue,
+            )
+            .unwrap();
+        assert_eq!(repo.state(), git2::RepositoryState::Clean);
+        assert_eq!(repo.head().unwrap().target(), before);
+        assert_eq!(service.load_dirty_snapshot().unwrap().staged_files.len(), 1);
+    }
+
+    #[test]
+    fn aborting_a_paused_revert_restores_only_its_own_stash_after_reopening() {
+        let (temp, repo) = init_test_repo("revert_abort_stash");
+        configure_test_signature(&repo);
+        write_file(&temp.path, "tracked.txt", "change A\n");
+        let target = commit_all(&repo, "A");
+        write_file(&temp.path, "tracked.txt", "change B\n");
+        let before = commit_all(&repo, "B");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        write_file(&temp.path, "draft", "local draft");
+        assert!(matches!(
+            revert_commit(&mut service, &target.to_string(), true).unwrap(),
+            RevertStatus::RevertConflicted
+        ));
+        drop(service);
+        assert!(!temp.path.join("draft").exists());
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        service
+            .resume_sequencer(
+                crate::core::WorkingTreeOperation::Revert,
+                super::super::SequencerAction::Abort,
+            )
+            .unwrap();
+        assert_eq!(repo.head().unwrap().target(), Some(before));
+        assert_eq!(fs::read(temp.path.join("draft")).unwrap(), b"local draft");
+        assert!(super::super::stashes::load_stashes(&service).is_empty());
     }
 
     #[test]

@@ -328,7 +328,7 @@ fn detail_write_intent(action: &DetailAction) -> Option<GitWriteIntent> {
         | DetailAction::CommitConfirmed => Some(GitWriteIntent::FastLocal),
         DetailAction::MarkConflictResolved(_)
         | DetailAction::MarkAllConflictsResolved
-        | DetailAction::ResumeRebase(_)
+        | DetailAction::ResumeSequencer(..)
         | DetailAction::AbortMergeConfirmed
         | DetailAction::RewordConfirmed => Some(GitWriteIntent::Normal),
         _ => None,

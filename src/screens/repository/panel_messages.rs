@@ -212,7 +212,10 @@ pub enum DetailAction {
     DiscardFileRequested(String),
     CommitConfirmed,
     AbortMergeConfirmed,
-    ResumeRebase(crate::services::git::RebaseAction),
+    ResumeSequencer(
+        crate::core::WorkingTreeOperation,
+        crate::services::git::SequencerAction,
+    ),
     CommitFileClicked {
         commit_idx: usize,
         path: String,

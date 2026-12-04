@@ -221,13 +221,7 @@ fn signature_for_paths(
     file_path: &str,
     is_staged: bool,
 ) -> DirtyDiffSignature {
-    let left_key = |id: git2::Oid| {
-        if old_path == file_path {
-            id.to_string()
-        } else {
-            format!("{old_path}:{id}")
-        }
-    };
+    let left_key = |id: git2::Oid, mode: u32| format!("{old_path}:{mode:o}:{id}");
     if is_staged {
         let head = repo
             .head()
@@ -235,12 +229,12 @@ fn signature_for_paths(
             .and_then(|h| h.peel_to_commit().ok())
             .and_then(|c| c.tree().ok())
             .and_then(|t| t.get_path(Path::new(old_path)).ok())
-            .map(|e| left_key(e.id()));
+            .map(|e| left_key(e.id(), e.filemode() as u32));
         let index = repo
             .index()
             .ok()
             .and_then(|i| i.get_path(Path::new(file_path), 0))
-            .map(|e| e.id.to_string());
+            .map(|e| format!("{:o}:{}", e.mode, e.id));
         DirtyDiffSignature {
             left: head,
             right: index,
@@ -250,11 +244,11 @@ fn signature_for_paths(
             .index()
             .ok()
             .and_then(|i| i.get_path(Path::new(old_path), 0))
-            .map(|e| left_key(e.id));
+            .map(|e| left_key(e.id, e.mode));
         let workdir = repo
             .workdir()
             .map(|wd| wd.join(file_path))
-            .and_then(|p| std::fs::metadata(&p).ok())
+            .and_then(|p| std::fs::symlink_metadata(&p).ok())
             .map(|m| {
                 let size = m.len();
                 let mtime = m
@@ -263,7 +257,11 @@ fn signature_for_paths(
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_nanos())
                     .unwrap_or(0);
-                format!("{size}:{mtime}")
+                #[cfg(unix)]
+                let mode = std::os::unix::fs::PermissionsExt::mode(&m.permissions());
+                #[cfg(not(unix))]
+                let mode = m.permissions().readonly() as u32;
+                format!("{size}:{mtime}:{mode:o}")
             });
         DirtyDiffSignature {
             left: index,
@@ -368,6 +366,17 @@ where
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
             *in_target_file.borrow_mut() = path == file_path;
+            let old_mode = u32::from(delta.old_file().mode());
+            let new_mode = u32::from(delta.new_file().mode());
+            if path == file_path && old_mode != 0 && new_mode != 0 && old_mode != new_mode {
+                lines.borrow_mut().push(WorkingTreeDiffLine {
+                    line_type: DiffLineType::FileHeader,
+                    content: format!("File mode {old_mode:06o} → {new_mode:06o}"),
+                    old_lineno: None,
+                    new_lineno: None,
+                    segments: vec![],
+                });
+            }
             true
         },
         None,
@@ -1143,6 +1152,28 @@ mod tests {
         let sig_a = compute_dirty_signature(&service.repo, "tracked.txt", false);
         let sig_b = compute_dirty_signature(&service.repo, "tracked.txt", false);
         assert_eq!(sig_a, sig_b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_bit_changes_refresh_the_diff_for_both_sides_of_the_index() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let (temp, repo) = init_test_repo("mode_only_diff");
+        let service = GitService::open(temp.path_str()).unwrap();
+        let unstaged = compute_dirty_signature(&repo, "tracked.txt", false);
+        let staged = compute_dirty_signature(&repo, "tracked.txt", true);
+        fs::set_permissions(
+            temp.path.join("tracked.txt"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let diff = load_working_tree_diff(&service, "tracked.txt", false).unwrap();
+        assert_ne!(diff.dirty_signature.unwrap(), unstaged);
+        assert_eq!(diff.lines[0].content, "File mode 100644 → 100755");
+        super::super::working_tree::stage_files(&service, &["tracked.txt".into()]).unwrap();
+        let diff = load_working_tree_diff(&service, "tracked.txt", true).unwrap();
+        assert_ne!(diff.dirty_signature.unwrap(), staged);
+        assert_eq!(diff.lines[0].content, "File mode 100644 → 100755");
     }
 
     #[test]

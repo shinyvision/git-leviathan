@@ -25,6 +25,19 @@ pub enum WorkingTreeOperation {
     None,
     Merge,
     Rebase,
+    CherryPick,
+    Revert,
+}
+
+impl WorkingTreeOperation {
+    pub fn sequencer_command(self) -> Option<&'static str> {
+        match self {
+            Self::Rebase => Some("rebase"),
+            Self::CherryPick => Some("cherry-pick"),
+            Self::Revert => Some("revert"),
+            Self::Merge | Self::None => None,
+        }
+    }
 }
 
 /// Pure git-domain commit data.

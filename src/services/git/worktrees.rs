@@ -451,7 +451,10 @@ mod tests {
         assert!(primary.checkout_branch("linked").is_err());
         assert!(primary.delete_branch("linked", false, true).is_err());
         secondary
-            .resume_rebase(crate::services::git::RebaseAction::Abort)
+            .resume_sequencer(
+                crate::core::WorkingTreeOperation::Rebase,
+                crate::services::git::SequencerAction::Abort,
+            )
             .unwrap();
         assert_eq!(secondary.current_branch_name().as_deref(), Some("linked"));
     }

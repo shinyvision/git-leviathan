@@ -18,6 +18,7 @@ mod remotes;
 mod revert;
 mod reword;
 mod rewrite;
+mod sequencer;
 mod squash;
 mod stashes;
 mod tags;
@@ -42,7 +43,7 @@ pub use media_diff::MediaDiffRequest;
 pub use notice::{take_git_notice_receiver, GitNotice};
 pub use process::{kill_running_fetch_processes, kill_running_git_processes};
 pub use push::{PushOutcome, PushTarget};
-pub use rebase::RebaseAction;
+pub use sequencer::SequencerAction;
 
 pub const COMMIT_LOAD_LIMIT: usize = 500;
 
@@ -344,8 +345,12 @@ impl GitService {
         rebase::rebase_current_onto(self, source_branch, target_ref)
     }
 
-    pub fn resume_rebase(&mut self, action: RebaseAction) -> Result<(), GitError> {
-        rebase::resume_rebase(self, action)
+    pub fn resume_sequencer(
+        &mut self,
+        operation: crate::core::WorkingTreeOperation,
+        action: SequencerAction,
+    ) -> Result<(), GitError> {
+        sequencer::resume_sequencer(self, operation, action)
     }
 
     pub fn stage_file(&mut self, path: &str) -> Result<(), GitError> {

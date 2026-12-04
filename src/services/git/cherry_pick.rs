@@ -59,6 +59,7 @@ pub(super) fn cherry_pick_commit(
 
     if !output.status.success() {
         if index_has_conflicts(&service.repo) || cherry_pick_mentions_conflict(&output) {
+            super::sequencer::remember_stash(service, "cherry-pick", created_stash);
             return Ok(CherryPickStatus::Conflicted);
         }
 
@@ -100,6 +101,50 @@ mod tests {
         init_test_repo, write_file,
     };
     use std::fs;
+
+    #[test]
+    fn resolving_a_cherry_pick_to_ours_keeps_it_available_to_skip() {
+        use crate::{core::WorkingTreeOperation, services::git::SequencerAction};
+        let (temp, repo) = init_test_repo("pick_no_changes");
+        configure_test_signature(&repo);
+        let branch = repo.head().unwrap().shorthand().unwrap().to_owned();
+        create_branch(&repo, "topic");
+        checkout_branch_for_setup(&repo, "topic");
+        write_file(&temp.path, "tracked.txt", "topic\n");
+        let picked = commit_all(&repo, "topic");
+        checkout_branch_for_setup(&repo, &branch);
+        write_file(&temp.path, "tracked.txt", "ours\n");
+        let before = commit_all(&repo, "ours");
+        write_file(&temp.path, "draft", "local work");
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        assert!(matches!(
+            cherry_pick_commit(&mut service, &picked.to_string(), true).unwrap(),
+            CherryPickStatus::Conflicted
+        ));
+        drop(service);
+        assert!(!temp.path.join("draft").exists());
+        let mut service = GitService::open(temp.path_str()).unwrap();
+        let conflict = service.load_conflict_resolution("tracked.txt").unwrap();
+        service
+            .save_conflict_resolution("tracked.txt", "ours\n", conflict.source_hash)
+            .unwrap();
+        let dirty = service.load_dirty_snapshot().unwrap();
+        assert_eq!(dirty.operation, WorkingTreeOperation::CherryPick);
+        assert!(!dirty.has_changes());
+        assert!(service
+            .resume_sequencer(WorkingTreeOperation::Rebase, SequencerAction::Skip)
+            .is_err());
+        service
+            .resume_sequencer(WorkingTreeOperation::CherryPick, SequencerAction::Skip)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(temp.path.join("draft")).unwrap(),
+            b"local work"
+        );
+        assert!(super::super::stashes::load_stashes(&service).is_empty());
+        assert_eq!(repo.state(), git2::RepositoryState::Clean);
+        assert_eq!(repo.head().unwrap().target(), Some(before));
+    }
 
     #[test]
     fn cherry_pick_conflict_leaves_hunks_for_resolution() {

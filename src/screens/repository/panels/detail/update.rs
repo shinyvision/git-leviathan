@@ -518,7 +518,7 @@ pub(in crate::screens::repository) fn update(
                 },
             )
         }
-        DetailAction::ResumeRebase(action) => {
+        DetailAction::ResumeSequencer(operation, action) => {
             let Some(operation_id) = ctx.data.operations.begin_write() else {
                 return Task::none();
             };
@@ -527,7 +527,7 @@ pub(in crate::screens::repository) fn update(
             let tab_id = ctx.tab_id;
             Task::perform(
                 git_write_work(move || {
-                    repo.resume_rebase(action)
+                    repo.resume_sequencer(operation, action)
                         .map(|s| presenter.project_loaded(s))
                 }),
                 move |result| {
@@ -728,7 +728,7 @@ fn action_focuses_detail(action: &DetailAction) -> bool {
             | DetailAction::DiscardSelectedFilesRequested
             | DetailAction::DiscardFileRequested(_)
             | DetailAction::CommitConfirmed
-            | DetailAction::ResumeRebase(_)
+            | DetailAction::ResumeSequencer(..)
             | DetailAction::AbortMergeConfirmed
             | DetailAction::CommitFileClicked { .. }
             | DetailAction::MergedFileClicked { .. }

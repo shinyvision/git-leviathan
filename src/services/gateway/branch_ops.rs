@@ -46,9 +46,10 @@ pub trait BranchOps: RepoRead {
         target_branch: &str,
     ) -> Result<RepoSnapshot, GitError>;
     fn abort_merge(&self) -> Result<RepoSnapshot, GitError>;
-    fn resume_rebase(
+    fn resume_sequencer(
         &self,
-        action: crate::services::git::RebaseAction,
+        operation: crate::core::WorkingTreeOperation,
+        action: crate::services::git::SequencerAction,
     ) -> Result<RepoSnapshot, GitError>;
     fn rebase_current_onto(
         &self,

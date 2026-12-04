@@ -155,10 +155,10 @@ pub(super) fn on_cherry_pick_completed(
             super::helpers::handle_repo_loaded(screen, loaded)
         }
         Ok(LoadedCherryPickOutcome::Conflicted(loaded)) => {
-            let load_task = super::helpers::handle_repo_loaded(screen, loaded);
+            let load_task = super::helpers::handle_integration_result(screen, loaded);
             let toast_task = Task::done(Message::show_toast(ToastData::error(
-                "Cherry pick Failed",
-                "There are merge conflicts that need to be resolved",
+                "Cherry-pick paused",
+                "Review the working tree to resolve or skip this change.",
             )));
             Task::batch(vec![load_task, toast_task])
         }
@@ -186,7 +186,7 @@ pub(super) fn on_revert_completed(
             super::helpers::handle_repo_loaded(screen, loaded)
         }
         Ok(LoadedRevertOutcome::RevertConflicted(loaded)) => {
-            let load_task = super::helpers::handle_repo_loaded(screen, loaded);
+            let load_task = super::helpers::handle_integration_result(screen, loaded);
             let toast_task = Task::done(Message::show_toast(ToastData::error(
                 "Revert Failed",
                 "There are merge conflicts that need to be resolved",

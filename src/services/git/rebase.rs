@@ -1,14 +1,6 @@
-use super::helpers::{command_dir, index_has_conflicts, process_output_detail};
-use super::process::spawn_git_command_with_env;
+use super::sequencer::run_sequencer;
 use super::{checkout, GitService};
 use crate::services::git_error::GitError;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RebaseAction {
-    Continue,
-    Skip,
-    Abort,
-}
 
 pub(super) fn in_progress(state: git2::RepositoryState) -> bool {
     use git2::RepositoryState::*;
@@ -58,58 +50,12 @@ pub(super) fn rebase_current_onto(
         )));
     }
 
-    run_rebase(service, &["rebase", "--", target_ref], "rebase", true)
-}
-
-pub(super) fn resume_rebase(service: &GitService, action: RebaseAction) -> Result<(), GitError> {
-    if !in_progress(service.repo.state()) {
-        return Err(GitError::Other("there is no rebase in progress".into()));
-    }
-    match action {
-        RebaseAction::Continue => {
-            if index_has_conflicts(&service.repo) {
-                return Err(GitError::Other(
-                    "resolve and stage the remaining conflicts before continuing the rebase".into(),
-                ));
-            }
-            run_rebase(
-                service,
-                &["rebase", "--continue"],
-                "rebase --continue",
-                true,
-            )
-        }
-        RebaseAction::Skip => run_rebase(service, &["rebase", "--skip"], "rebase --skip", true),
-        RebaseAction::Abort => run_rebase(service, &["rebase", "--abort"], "rebase --abort", false),
-    }
-}
-
-fn run_rebase(
-    service: &GitService,
-    args: &[&str],
-    op: &str,
-    can_pause: bool,
-) -> Result<(), GitError> {
-    let output = spawn_git_command_with_env(
-        &command_dir(&service.repo)?,
-        args,
-        op,
-        &[("GIT_EDITOR", "true"), ("GIT_SEQUENCE_EDITOR", "true")],
-    )?;
-    if output.status.success()
-        || (can_pause && in_progress(service.repo.state()) && index_has_conflicts(&service.repo))
-    {
-        Ok(())
-    } else {
-        Err(GitError::Other(format!(
-            "{op} failed: {}",
-            process_output_detail(&output)
-        )))
-    }
+    run_sequencer(service, &["rebase", "--", target_ref], "rebase", true)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::SequencerAction;
     use super::*;
     use crate::core::WorkingTreeOperation;
     use crate::services::test_support::{
@@ -149,13 +95,17 @@ mod tests {
             let dirty = service.load_dirty_snapshot().unwrap();
             assert_eq!(dirty.operation, WorkingTreeOperation::Rebase);
             assert_eq!(dirty.conflicted_files[0].path, path);
-            assert!(service.resume_rebase(RebaseAction::Continue).is_err());
+            assert!(service
+                .resume_sequencer(WorkingTreeOperation::Rebase, SequencerAction::Continue)
+                .is_err());
             let original = service.load_conflict_resolution(path).unwrap();
             service
                 .save_conflict_resolution(path, "resolution\n", original.source_hash)
                 .unwrap();
             assert!(service.commit_dirty_changes("ordinary commit", "").is_err());
-            service.resume_rebase(RebaseAction::Continue).unwrap();
+            service
+                .resume_sequencer(WorkingTreeOperation::Rebase, SequencerAction::Continue)
+                .unwrap();
         }
         assert_eq!(service.repo.state(), git2::RepositoryState::Clean);
         assert_eq!(service.current_branch_name().as_deref(), Some("topic"));
@@ -181,12 +131,16 @@ mod tests {
             service.load_dirty_snapshot().unwrap().conflicted_files[0].path,
             "tracked.txt"
         );
-        service.resume_rebase(RebaseAction::Skip).unwrap();
+        service
+            .resume_sequencer(WorkingTreeOperation::Rebase, SequencerAction::Skip)
+            .unwrap();
         assert_eq!(
             service.load_dirty_snapshot().unwrap().conflicted_files[0].path,
             "second.txt"
         );
-        service.resume_rebase(RebaseAction::Skip).unwrap();
+        service
+            .resume_sequencer(WorkingTreeOperation::Rebase, SequencerAction::Skip)
+            .unwrap();
         assert_eq!(service.current_branch_name().as_deref(), Some("topic"));
         assert_eq!(service.repo.head().unwrap().target(), Some(target));
         assert!(service.load_dirty_snapshot().is_none());
@@ -202,7 +156,9 @@ mod tests {
         assert_eq!(dirty.conflicted_files[0].path, "tracked.txt");
         assert_eq!(dirty.staged_files[0].path, "unrelated");
         assert!(service.checkout_branch("target").is_err());
-        assert!(service.resume_rebase(RebaseAction::Continue).is_err());
+        assert!(service
+            .resume_sequencer(WorkingTreeOperation::Rebase, SequencerAction::Continue)
+            .is_err());
     }
 
     #[test]
@@ -216,7 +172,9 @@ mod tests {
         let dirty = service.load_dirty_snapshot().unwrap();
         assert!(!dirty.has_changes());
         assert_eq!(dirty.operation, WorkingTreeOperation::Rebase);
-        service.resume_rebase(RebaseAction::Abort).unwrap();
+        service
+            .resume_sequencer(WorkingTreeOperation::Rebase, SequencerAction::Abort)
+            .unwrap();
         assert_eq!(service.current_branch_name().as_deref(), Some("topic"));
         assert_eq!(service.repo.head().unwrap().target(), Some(topic));
         assert!(service.load_dirty_snapshot().is_none());

@@ -383,12 +383,13 @@ impl BranchOps for GitRepositoryGateway {
         })
     }
 
-    fn resume_rebase(
+    fn resume_sequencer(
         &self,
-        action: crate::services::git::RebaseAction,
+        operation: crate::core::WorkingTreeOperation,
+        action: crate::services::git::SequencerAction,
     ) -> Result<RepoSnapshot, GitError> {
         self.with_service(|service| {
-            service.resume_rebase(action)?;
+            service.resume_sequencer(operation, action)?;
             Ok(service.load_repo(COMMIT_LOAD_LIMIT))
         })
     }
