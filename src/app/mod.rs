@@ -165,7 +165,7 @@ impl App {
             return (app, Task::none());
         }
 
-        let task = app.load_initial_repos();
+        app.load_initial_repos();
         // `load_initial_repos` selected the persisted most-recent repo; each
         // restored plugin tab activates itself, so remember the intended repo
         // tab and re-select it afterward instead of landing on the last
@@ -174,9 +174,8 @@ impl App {
         app.restore_plugin_tabs();
         // A remembered plugin tab could only be resolved now.
         let intended_active = app.tabs.remembered_startup_tab().unwrap_or(intended_active);
-        if app.tabs.active_tab_id() != intended_active {
-            let _ = app.tabs.select(intended_active);
-        }
+        let selection = app.tabs.select(intended_active);
+        let task = Task::batch([selection, app.tabs.load_visible_repository()]);
         app.sync_repository_to_plugins();
         app.process_tab_changes();
         app.rebuild_slot_registries();
@@ -185,7 +184,7 @@ impl App {
         (app, task)
     }
 
-    fn load_initial_repos(&mut self) -> Task<Message> {
+    fn load_initial_repos(&mut self) {
         let config = AppConfig::load();
         let env_repo = config.repo_path();
         self.tabs.restore_workspaces(env_repo.is_some());
@@ -207,8 +206,7 @@ impl App {
                 .unwrap_or_else(|_| (Vec::new(), None))
         };
 
-        let initial_tasks = self.tabs.load_initial_repos(repo_paths, most_recent_repo);
-        Task::batch(initial_tasks)
+        self.tabs.load_initial_repos(repo_paths, most_recent_repo);
     }
 
     fn restore_plugin_tabs(&mut self) {
@@ -247,9 +245,12 @@ impl App {
 
     pub(super) fn drain_pending_navigation_effects(&mut self) -> Task<Message> {
         let effects = self.plugin_host.take_pending_navigation_effects();
+        let mut tasks = Vec::new();
         for effect in effects {
             match effect {
-                PluginNavigationEffect::NavigateRepository => self.navigate_to_repository_tab(),
+                PluginNavigationEffect::NavigateRepository => {
+                    tasks.push(self.navigate_to_repository_tab())
+                }
                 PluginNavigationEffect::OpenScreen {
                     plugin_id,
                     screen_id,
@@ -258,10 +259,10 @@ impl App {
                 }
             }
         }
-        Task::none()
+        Task::batch(tasks)
     }
 
-    fn navigate_to_repository_tab(&mut self) {
+    fn navigate_to_repository_tab(&mut self) -> Task<Message> {
         let bound = self
             .tabs
             .active_plugin_screen()
@@ -271,9 +272,10 @@ impl App {
             .and_then(|path| self.tabs.tab_id_for_path(path))
             .or_else(|| self.tabs.first_repository_tab_id());
         if let Some(tab_id) = target {
-            let _ = self.tabs.select(tab_id);
             self.plugin_host.clear_active_screen();
+            return self.tabs.select(tab_id);
         }
+        Task::none()
     }
 
     fn open_plugin_screen_tab(
@@ -356,6 +358,7 @@ impl App {
             Message::Toast(tm) => self.update_toast(tm),
             Message::Plugin(pm) => self.update_plugin(pm),
         };
+        let visible = self.tabs.load_visible_repository();
         self.sync_active_plugin_screen_to_host();
         self.sync_repository_to_plugins();
         self.sync_toolbar_dialog_to_plugins();
@@ -386,6 +389,8 @@ impl App {
             git_drain,
             ui_effects,
             navigation,
+            visible,
+            self.tabs.load_visible_repository(),
         ])
     }
 
@@ -518,15 +523,10 @@ impl App {
     /// does not bump the repo revision and both already self-short-circuit on
     /// unchanged state.
     fn sync_repository_to_plugins(&mut self) {
-        let bound_repo_tab = self
-            .tabs
-            .active_plugin_screen()
-            .and_then(|s| s.bound_repo_path().map(ToOwned::to_owned))
-            .and_then(|path| self.tabs.tab_id_for_path(&path));
         let source_screen = self
             .tabs
-            .active_screen()
-            .or_else(|| bound_repo_tab.and_then(|id| self.tabs.screen(id)));
+            .visible_repository_id()
+            .and_then(|id| self.tabs.screen(id));
         let active_gateway = source_screen.map(|screen| screen.active_gateway());
         let selection = source_screen
             .map(|screen| screen.selection_context_snapshot())
@@ -714,6 +714,7 @@ impl App {
                     tasks.push(t);
                 }
             }
+            tasks.push(self.tabs.load_visible_repository());
             self.sync_repository_to_plugins();
             self.process_tab_changes();
         }
@@ -922,13 +923,14 @@ mod tests {
     fn app_with_repository() -> (test_support::TempRepo, App) {
         let (repo_dir, _repo) = test_support::init_test_repo("plugin_dialog_bridge");
         let mut app = empty_test_app();
-        let _ = app.tabs.load_initial_repos(
+        app.tabs.load_initial_repos(
             vec![(
                 repo_dir.path.to_string_lossy().into_owned(),
                 WorkspaceId::DEFAULT,
             )],
             None,
         );
+        let _ = app.tabs.load_visible_repository();
         (repo_dir, app)
     }
 

@@ -25,6 +25,7 @@ impl App {
         tab_id: TabId,
         result: Result<Box<LoadedRepo>, GitError>,
     ) -> Task<Message> {
+        self.tabs.finish_opening(tab_id);
         match result {
             Ok(snapshot) => {
                 let active_id = self.tabs.active_tab_id();

@@ -90,7 +90,7 @@ impl App {
                 let status = detect_git();
                 if status.is_available() {
                     self.no_git_screen = None;
-                    return self.load_initial_repos();
+                    self.load_initial_repos();
                 } else if let Some(screen) = self.no_git_screen.as_mut() {
                     screen.set_status(status);
                 }

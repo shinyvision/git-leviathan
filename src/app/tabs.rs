@@ -63,6 +63,7 @@ impl TabEntry {
 pub struct TabManager {
     tabs: Vec<TabEntry>,
     screens: HashMap<TabId, RepositoryScreen>,
+    opening: HashSet<TabId>,
     plugin_screens: HashMap<TabId, PluginScreen>,
     active_tab_id: TabId,
     next_tab_id: TabId,
@@ -99,6 +100,7 @@ impl TabManager {
         Self {
             tabs: Vec::new(),
             screens: HashMap::new(),
+            opening: HashSet::new(),
             plugin_screens: HashMap::new(),
             active_tab_id: NO_TAB,
             next_tab_id: TabId(0),
@@ -261,14 +263,13 @@ impl TabManager {
     /// Create one tab per `repos` entry, each in its stored workspace
     /// (unknown workspaces fall back to the default). Sets the active tab to
     /// the one matching `most_recent` when it is in the active workspace,
-    /// else the workspace's remembered tab, else its first. Returns the
-    /// initial-load tasks for each new screen.
+    /// else the workspace's remembered tab, else its first. Repository screens
+    /// are opened on demand once the final selection is known.
     pub fn load_initial_repos(
         &mut self,
         repos: Vec<(String, WorkspaceId)>,
         most_recent: Option<String>,
-    ) -> Vec<Task<Message>> {
-        let mut initial_tasks = Vec::new();
+    ) {
         let mut most_recent_tab_id: Option<TabId> = None;
         for (repo_path, workspace) in repos {
             let workspace = if self.workspaces.contains(workspace) {
@@ -276,13 +277,12 @@ impl TabManager {
             } else {
                 WorkspaceId::DEFAULT
             };
-            let (tab_id, task) = self.push_new_tab(repo_path.clone(), workspace);
+            let tab_id = self.push_new_tab(repo_path.clone(), workspace);
             if most_recent.as_deref() == Some(repo_path.as_str())
                 && workspace == self.active_workspace
             {
                 most_recent_tab_id = Some(tab_id);
             }
-            initial_tasks.push(task);
         }
 
         // The workspace's remembered tab is at least as fresh as the global
@@ -301,7 +301,6 @@ impl TabManager {
             self.active_tab_id = NO_TAB;
             self.active_tab_persisted = false;
         }
-        initial_tasks
     }
 
     /// The tab the active workspace remembers by path, once restored — for
@@ -317,20 +316,45 @@ impl TabManager {
             .filter(|id| self.entry(*id).is_some_and(|t| t.workspace == workspace))
     }
 
-    fn push_new_tab(
-        &mut self,
-        repo_path: String,
-        workspace: WorkspaceId,
-    ) -> (TabId, Task<Message>) {
+    fn push_new_tab(&mut self, repo_path: String, workspace: WorkspaceId) -> TabId {
         let name = tab_name_from_path(&repo_path);
         let tab_id = self.next_tab_id;
         self.next_tab_id = TabId(self.next_tab_id.raw() + 1);
+        self.tabs.push(TabEntry {
+            id: tab_id,
+            name,
+            kind: TabKind::Repository { path: repo_path },
+            workspace,
+        });
+        self.bump_revision();
+        tab_id
+    }
 
+    /// A plugin tab can show data from a repository whose tab is hidden.
+    pub fn visible_repository_id(&self) -> Option<TabId> {
+        if let Some(plugin) = self.active_plugin_screen() {
+            return plugin
+                .bound_repo_path()
+                .and_then(|path| self.tab_id_for_path(path));
+        }
+        Some(self.active_tab_id)
+    }
+
+    pub fn load_visible_repository(&mut self) -> Task<Message> {
+        let Some(tab_id) = self.visible_repository_id() else {
+            return Task::none();
+        };
+        if self.screens.contains_key(&tab_id) {
+            return Task::none();
+        }
+        let Some(repo_path) = self.entry(tab_id).and_then(TabEntry::repo_path) else {
+            return Task::none();
+        };
         let (primary_path, active_path) =
-            match resolve_primary_and_active(std::path::Path::new(&repo_path)) {
+            match resolve_primary_and_active(std::path::Path::new(repo_path)) {
                 Ok(pair) => pair,
                 Err(_) => {
-                    let p = std::path::PathBuf::from(&repo_path);
+                    let p = PathBuf::from(repo_path);
                     (p.clone(), p)
                 }
             };
@@ -344,16 +368,13 @@ impl TabManager {
         let fleet = GatewayFleet::new(primary_path, primary_gateway, active_path, active_gateway);
         let screen = RepositoryScreen::new(fleet, self.presenter.clone(), tab_id);
         let task = screen.initial_load_task(tab_id);
-
-        self.tabs.push(TabEntry {
-            id: tab_id,
-            name,
-            kind: TabKind::Repository { path: repo_path },
-            workspace,
-        });
         self.screens.insert(tab_id, screen);
-        self.bump_revision();
-        (tab_id, task)
+        self.opening.insert(tab_id);
+        task
+    }
+
+    pub fn finish_opening(&mut self, tab_id: TabId) {
+        self.opening.remove(&tab_id);
     }
 
     /// Open a new tab for `path` in the active workspace. If already open
@@ -377,13 +398,13 @@ impl TabManager {
             let _ = settings.set_repo_workspace(&repo_path, workspace.raw());
         }
 
-        let (tab_id, task) = self.push_new_tab(repo_path, workspace);
+        let tab_id = self.push_new_tab(repo_path, workspace);
         self.active_tab_id = tab_id;
         self.active_tab_persisted = false;
         // `add_repo` files the repo first; store the in-memory order (new tab
         // last) so it reopens where it is shown.
         self.persist_tab_order();
-        Ok(task)
+        Ok(self.load_visible_repository())
     }
 
     /// Open (or focus) a plugin screen tab. New tabs go into `workspace`
@@ -473,6 +494,7 @@ impl TabManager {
         let neighbor = self.neighbor_in_workspace(tab_id);
         self.tabs.remove(tab_idx);
         self.screens.remove(&tab_id);
+        self.opening.remove(&tab_id);
         self.plugin_screens.remove(&tab_id);
         self.workspace_active_tab.retain(|_, t| *t != tab_id);
         self.bump_revision();
@@ -513,11 +535,13 @@ impl TabManager {
     /// aren't left blank until the next tab switch.
     fn wake_tab(&mut self, tab_id: TabId) -> Task<Message> {
         if let Some(screen) = self.screens.get_mut(&tab_id) {
-            if screen.is_hibernated() {
+            if screen.is_hibernated() && !self.opening.contains(&tab_id) {
                 return screen.rehydrate_task();
             }
         } else if let Some(screen) = self.plugin_screens.get_mut(&tab_id) {
             screen.set_focused(true);
+        } else {
+            return self.load_visible_repository();
         }
         Task::none()
     }
@@ -645,17 +669,19 @@ impl TabManager {
             // carry over. Default means "nothing held"; a real keypress will
             // update it before the user's next click lands.
             screen.on_modifiers_changed(keyboard::Modifiers::default());
-            if screen.is_hibernated() {
+            if self.opening.contains(&new_tab_id) {
+                Task::none()
+            } else if screen.is_hibernated() {
                 screen.rehydrate_task()
             } else {
                 let selected_idx = screen.get_selected_commit_index();
                 screen.select_commit(selected_idx)
             }
-        } else {
-            if let Some(screen) = self.plugin_screens.get_mut(&new_tab_id) {
-                screen.set_focused(true);
-            }
+        } else if let Some(screen) = self.plugin_screens.get_mut(&new_tab_id) {
+            screen.set_focused(true);
             Task::none()
+        } else {
+            self.load_visible_repository()
         }
     }
 
@@ -929,6 +955,45 @@ mod tests {
 
     fn make() -> TabManager {
         TabManager::new(Arc::new(DefaultPresenter::new())).without_persistence()
+    }
+
+    #[test]
+    fn restored_repositories_open_only_when_first_selected() {
+        let mut manager = make();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        git2::Repository::init(first.path()).unwrap();
+        git2::Repository::init(second.path()).unwrap();
+        let first = first.path().to_str().unwrap();
+        let second = second.path().to_str().unwrap();
+        manager.load_initial_repos(
+            vec![
+                (first.into(), WorkspaceId::DEFAULT),
+                (second.into(), WorkspaceId::DEFAULT),
+            ],
+            Some(second.into()),
+        );
+        assert!(manager.screens.is_empty());
+        assert_eq!(manager.tabs.len(), 2);
+        let plugin = manager.open_plugin_screen(
+            PluginScreenSummary {
+                plugin_id: "example".into(),
+                screen_id: "summary".into(),
+                title: "Summary".into(),
+                breadcrumbs: vec![],
+                bind_repository: true,
+            },
+            Some(second.into()),
+            None,
+        );
+        assert_eq!(manager.active_tab_id(), plugin);
+        let _ = manager.load_visible_repository();
+        assert_eq!(manager.screens.len(), 1);
+        assert!(manager
+            .screen(manager.tab_id_for_path(second).unwrap())
+            .is_some());
+        let _ = manager.select(manager.tab_id_for_path(first).unwrap());
+        assert_eq!(manager.screens.len(), 2);
     }
 
     #[test]

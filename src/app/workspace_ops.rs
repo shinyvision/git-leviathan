@@ -422,7 +422,7 @@ mod tests {
         let repos: Vec<TempRepo> = (0..count)
             .map(|i| test_support::init_test_repo(&format!("workspace_ops_{i}")).0)
             .collect();
-        let _ = app.tabs.load_initial_repos(
+        app.tabs.load_initial_repos(
             repos
                 .iter()
                 .map(|r| (r.path_str().to_string(), WorkspaceId::DEFAULT))
